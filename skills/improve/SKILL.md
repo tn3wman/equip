@@ -11,7 +11,7 @@ Change the agent system only on evidence, and measure each change. **Done means:
 
 Run `equip improve help`. It must return JSON with `"feature": "improvement-loop"`, which needs CLI 1.1.10 or newer and Node 22.20 or newer. Older CLIs print status output instead. In that case, report that recording is unavailable rather than claiming a write.
 
-The ledger is `~/.equip/improvement/ledger.sqlite`. It stays local and holds no credentials. [references/ledger.md](references/ledger.md) has the payload shapes and the runner contract; read it before writing payloads.
+The ledger is `$EQUIP_HOME/improvement/ledger.sqlite`; the installed `equip` wrapper sets `EQUIP_HOME` to `~/.equip/state`. It stays local and holds no credentials. [references/ledger.md](references/ledger.md) has the payload shapes and the runner contract; read it before writing payloads.
 
 ## Record
 
