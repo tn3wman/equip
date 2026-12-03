@@ -39,3 +39,7 @@ Climb with `climb`'s rules, using the Equip runner as the eval:
 - Record the decision as agent feedback on the source run.
 
 Publish a kept change to the skill or instruction file through Equip, with `cross-review` under the global rules.
+
+## Measure triggering
+
+A skill's `evals/triggers.json` lists queries that should trigger it and near-misses that should not. To measure its description, register a `capability` case whose prompt names that file's absolute path and pins it as `triggers.json (sha256 <hash>)`, then run `equip improve evaluate <id> --runner <absolute path to this skill>/scripts/trigger-runner.mjs --timeout-ms 900000`. The runner gives each query one isolated `claude -p` turn with only the configuration's skills and only the Skill tool; it reads `~/.claude/settings.json` live, so keep `skillOverrides` and model settings fixed across an experiment's arms; a case passes when at least half the should-queries trigger the skill and at most half the near-misses do.
