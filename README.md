@@ -51,7 +51,7 @@ equip improve evaluate <experiment-id> --runner /absolute/trusted-runner.mjs --r
 equip improve compare <experiment-id>
 ```
 
-The ledger lives at `$EQUIP_HOME/improvement/ledger.sqlite`, defaulting to `~/.equip/improvement/ledger.sqlite`. Evidence stays local and separate from account sync. Missing user feedback stays unknown. Configuration snapshots identify declared inputs, not proof that a model loaded them. Evaluation runs only an explicitly supplied trusted runner in an environment you isolate; it provides no OS sandbox, automatic model calls, or recurring schedule.
+The ledger lives at `$EQUIP_HOME/improvement/ledger.sqlite`. The installed `equip` wrapper sets `EQUIP_HOME` to `~/.equip/state`; without it, the default is `~/.equip`. Evidence stays local and separate from account sync. Missing user feedback stays unknown. Configuration snapshots identify declared inputs, not proof that a model loaded them. Evaluation runs only an explicitly supplied trusted runner in an environment you isolate; it provides no OS sandbox, automatic model calls, or recurring schedule.
 
 Use the discoverable [improve skill](skills/improve/SKILL.md) for the full loop. Its [payload and runner examples](skills/improve/references/ledger.md) cover recording, case creation, experiment setup, and keep/revert decisions. Payloads follow [the CLI types](cli/improvement/types.ts). All commands return JSON; payload commands also accept `--file -` for stdin. Use `equip improve export --directory <new-private-directory>` and `equip improve import --directory <private-directory>` for chunked backups beyond single JSON input limits. Keep private payloads and exports outside the repository.
 
