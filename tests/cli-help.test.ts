@@ -54,4 +54,8 @@ test("help prints usage and exits 0 before reading state or touching the network
   assert.equal(await readFile(join(root, "state.json"), "utf8"), "NOT JSON");
   // Without --help, the same state breaks status, proving the fixture would catch a state read.
   assert.notEqual((await cli(["status"])).code, 0);
+  // An option value of -h is data, not a help request: the command proceeds to read state.
+  const value = await cli(["profile", "add", "work", "--path", "-h"]);
+  assert.doesNotMatch(value.stdout, /^Usage:/);
+  assert.notEqual(value.code, 0);
 });

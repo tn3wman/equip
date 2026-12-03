@@ -45,3 +45,16 @@ test("keeps different skills, messages, and profile or project locations apart",
 test("reports nothing when every destination synchronized", () => {
   assert.deepEqual(receiptFailureSummary(desired, [receipt("skill-1", "codex", { status: "synchronized" })]), []);
 });
+
+test("counts every destination and never merges a name with another's message", () => {
+  const twins = { ...desired, skills: [{ id: "a", name: "demo" }], instructions: [{ id: "b", title: "demo: install" }] } as unknown as DesiredState;
+  const receipts = [
+    receipt("a", "codex", { profile: "work", message: "install: permission denied" }),
+    receipt("a", "codex", { profile: "work", message: "install: permission denied" }),
+    receipt("b", "codex", { message: "permission denied" }),
+  ];
+  assert.deepEqual(receiptFailureSummary(twins, receipts), [
+    "demo: install: permission denied (2 destinations: codex/work)",
+    "demo: install: permission denied (1 destination: codex)",
+  ]);
+});

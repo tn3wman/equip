@@ -653,8 +653,9 @@ const usage = `Usage: equip <command> [options]
   bootstrap --url URL        Download the CLI package [--output PATH]
 
 Options: --help, -h  Show this help`;
+// `-h` counts only right after the command, so an option value of `-h` isn't mistaken for help.
 const helpRequested = command === "help" || command === "--help" || command === "-h" ||
-  args.includes("--help") || args.includes("-h");
+  args.includes("--help") || args[0] === "-h";
 
 async function main() {
   if (command === "improve") {

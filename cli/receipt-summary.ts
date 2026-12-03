@@ -8,18 +8,21 @@ export function receiptFailureSummary(desired: DesiredState, receipts: Receipt[]
     ...desired.skills.map(skill => [skill.id, skill.name] as const),
     ...(desired.instructions ?? []).map(document => [document.id, document.title] as const),
   ]);
-  const groups = new Map<string, Set<string>>();
+  const groups = new Map<string, { failure: string; locations: string[] }>();
   for (const receipt of receipts) {
     if (receipt.status === "synchronized") continue;
-    const failure = `${names.get(receipt.skillId) ?? receipt.skillId}: ${receipt.message ?? receipt.status}`;
-    const location = [receipt.agent, receipt.profile].filter(Boolean).join("/") +
-      (receipt.project ? ` (${receipt.project})` : "");
-    groups.set(failure, (groups.get(failure) ?? new Set()).add(location));
+    const name = names.get(receipt.skillId) ?? receipt.skillId;
+    const message = receipt.message ?? receipt.status;
+    const key = JSON.stringify([name, message]);
+    const group = groups.get(key) ?? { failure: `${name}: ${message}`, locations: [] };
+    group.locations.push([receipt.agent, receipt.profile].filter(Boolean).join("/") +
+      (receipt.project ? ` (${receipt.project})` : ""));
+    groups.set(key, group);
   }
-  return [...groups].map(([failure, set]) => {
-    const locations = [...set].sort();
-    const more = locations.length - listedLocations;
-    const listed = locations.slice(0, listedLocations).join(", ") + (more > 0 ? `, … +${more} more` : "");
-    return `${failure} (${locations.length} destination${locations.length === 1 ? "" : "s"}: ${listed})`;
+  return [...groups.values()].map(({ failure, locations }) => {
+    const listed = [...new Set(locations)].sort();
+    const more = listed.length - listedLocations;
+    const shown = listed.slice(0, listedLocations).join(", ") + (more > 0 ? `, … +${more} more` : "");
+    return `${failure} (${locations.length} destination${locations.length === 1 ? "" : "s"}: ${shown})`;
   });
 }
