@@ -1,0 +1,35 @@
+{
+  "skill": "improve",
+  "should": [
+    "$improve",
+    "let's do a retrospective on that run",
+    "why do agents keep asking me questions they could answer themselves?",
+    "record that this run needed steering: I had to tell it twice to run the tests",
+    "test whether this edit to the fix skill actually helps before we publish it",
+    "the land skill keeps forgetting to check the deploy, figure out why and fix the instructions",
+    "log my feedback on that run: I would delegate this kind of task again",
+    "compare the old and new CLAUDE.md over a few runs"
+  ],
+  "shouldNot": [
+    {
+      "query": "edit the land skill to add a step for checking Vercel deploys",
+      "expect": "writing-for-agents"
+    },
+    {
+      "query": "make the indexer faster",
+      "expect": "climb"
+    },
+    {
+      "query": "get a second opinion on this change",
+      "expect": "cross-review"
+    },
+    {
+      "query": "find a skill for writing release notes",
+      "expect": "find-skills"
+    },
+    {
+      "query": "add a hook that runs prettier after every edit",
+      "expect": "update-config"
+    }
+  ]
+}
