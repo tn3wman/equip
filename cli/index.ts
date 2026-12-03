@@ -30,6 +30,7 @@ import { consolidate } from "./consolidate.ts";
 import type { RecoveryArchive } from "./recovery.ts";
 import { discoverInstructionLocations, supportedInstructionLocations, synchronizeInstructions, syncLocalInstructions } from "./instructions.ts";
 import { acquireLock, renameReplacing } from "./atomic.ts";
+import { receiptFailureSummary } from "./receipt-summary.ts";
 
 const exec = promisify(execFile);
 const run = (file: string, commandArgs: string[]) => exec(file, commandArgs);
@@ -344,18 +345,10 @@ async function runSync(s: State) {
   try {return await applyState(s);}
   finally {release();}
 }
-function receiptFailureSummary(desired: DesiredState, receipts: Receipt[]) {
-  const names = new Map([
-    ...desired.skills.map(skill => [skill.id, skill.name] as const),
-    ...(desired.instructions ?? []).map(document => [document.id, document.title] as const),
-  ]);
-  return receipts
-    .filter(receipt => receipt.status !== "synchronized")
-    .map(receipt => {
-      const location = [receipt.agent, receipt.profile].filter(Boolean).join("/") +
-        (receipt.project ? ` (${receipt.project})` : "");
-      return `${names.get(receipt.skillId) ?? receipt.skillId} at ${location}: ${receipt.message ?? receipt.status}`;
-    });
+function reportSync(receipts: Receipt[], failures: string[]) {
+  if (command !== "sync" && command !== "tidy") return;
+  console.log(`${receipts.filter(receipt => receipt.status === "synchronized").length} installation(s) synchronized.`);
+  for (const failure of failures) console.log(failure);
 }
 async function applyState(s: State) {
   if (!s.token) throw new Error("Not connected. Run equip connect.");
@@ -499,6 +492,7 @@ async function applyState(s: State) {
     if (desired.disconnect === "remove") receipts.push(...await synchronizeInstructions(
       {generation:desired.generation,skills:[],resolutions:{},instructions:[]},allInstructionLocations,equipHome,s.deviceId,archive));
     await postReceipts(s, base, desired, receipts);
+    reportSync(receipts, receiptFailureSummary(desired, receipts));
     if (receipts.some(receipt => receipt.status !== 'synchronized')) {
       await saveWorkerFields(s,{lastError:'Disconnect removal is waiting for local conflicts to be resolved.'});
       return receipts;
@@ -526,13 +520,15 @@ async function applyState(s: State) {
   await postReceipts(s, base, desired, receipts);
   const migration = await consolidate(equipHome,agentHome ?? homedir(),desired,archive);
   if (command === "tidy") console.log(JSON.stringify(migration,null,2));
+  const failures = receiptFailureSummary(desired, receipts);
+  reportSync(receipts, failures);
   if (receipts.every((receipt) => receipt.status === "synchronized"))
     s.lastSync = new Date().toISOString();
   s.lastError = [
     ...local.errors,
     ...localInstructions.errors,
     ...migration.errors,
-    ...receiptFailureSummary(desired, receipts),
+    ...failures,
   ].join("\n") || undefined;
   await saveWorkerFields(s, {
     lastSync: s.lastSync,
@@ -635,10 +631,40 @@ async function upgradeExistingService(s: State, retryLogon = false) {
   if (record) s.service = record;
 }
 
+const usage = `Usage: equip <command> [options]
+
+  connect [--headless]       Authorize this computer, sync, and start the background worker
+          [--server URL] [--name NAME] [--agents IDS] [--profile NAME] [--project PATH]
+          [--target PATH] [--no-detect] [--no-service]
+  sync                       Sync skills and instructions now; exits nonzero on any failure or conflict
+  tidy                       Sync, then print the Equip backup migration report as JSON
+  status                     Show connection state, lastSync, and lastError (default)
+  local add <path>           Publish a local skill folder to Equip
+  local remove <skill-name>  Delete a skill from Equip and its unchanged managed installations
+  local status               Show whether automatic local publishing is enabled
+  library import <path>      Copy a skill library folder into Equip [--name NAME]
+  library unlink             Unlink a folder linked by an older release
+  profile list|add|remove <name> [--agent ID]
+  project list|add|remove <path> [--agent ID]
+  disconnect [--remove]      Disconnect, retaining managed files unless --remove
+  improve help               Local improvement ledger commands (JSON)
+  compatibility              Show supported agents as JSON
+  worker                     Run the background sync loop
+  bootstrap --url URL        Download the CLI package [--output PATH]
+
+Options: --help, -h  Show this help`;
+const helpRequested = command === "help" || command === "--help" || command === "-h" ||
+  args.includes("--help") || args.includes("-h");
+
 async function main() {
   if (command === "improve") {
     const { improvementCommand } = await import("./improvement/index.ts");
-    console.log(JSON.stringify(await improvementCommand(args, equipHome), null, 2));
+    const improveArgs = helpRequested ? ["help"] : args;
+    console.log(JSON.stringify(await improvementCommand(improveArgs, equipHome), null, 2));
+    return;
+  }
+  if (helpRequested) {
+    console.log(usage);
     return;
   }
   if (command === "library") {
@@ -837,10 +863,6 @@ async function main() {
   }
   if (command === "sync" || command === "tidy") {
     const receipts = await runSync(await state());
-    for (const r of receipts)
-      console.log(
-        `${r.status.padEnd(12)} ${r.agent}/${r.skillId}${r.message ? ` — ${r.message}` : ""}`,
-      );
     if (command === "sync" && receipts.some(receipt => receipt.status !== "synchronized"))
       process.exitCode = 1;
     return;

@@ -17,6 +17,7 @@ equip connect
 equip connect --headless
 equip status
 equip sync
+equip --help
 ```
 
 Use the dashboard to inspect installation results, resolve local changes, publish instructions, and disconnect a computer with a choice to retain or remove managed files. Private repository credentials stay on each computer.
@@ -27,7 +28,7 @@ Use `equip local remove <skill-name>` on a connected computer to delete a skill 
 
 If a CLI update fails, `equip status` reports `lastUpdateError`. Skills continue syncing with the installed CLI.
 
-`equip status` reports conflicted destinations in `lastError` and keeps `lastSync` at the last complete sweep. `equip sync` exits nonzero when any destination fails or conflicts.
+`equip status` reports conflicted destinations in `lastError` and keeps `lastSync` at the last complete sweep. Each failure appears once per skill or instruction and message, with its destination count and the first five destinations, such as `ux-council: Canonical skill changed locally and was preserved (61 destinations: aider-desk, antigravity, … +56 more)`. `equip sync` prints the same lines after its count of synchronized installations and exits nonzero when any destination fails or conflicts.
 
 ## T3 Code
 

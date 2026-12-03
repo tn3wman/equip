@@ -159,10 +159,10 @@ test(
         },
       }).then(() => undefined, error => error as { code?: number; stdout?: string; stderr?: string });
       assert.equal(failed?.code, 1, `${failed?.stdout ?? ""}${failed?.stderr ?? ""}`);
-      assert.match(failed?.stdout ?? "", /conflicted\s+codex\//);
+      assert.equal(failed?.stdout, "0 installation(s) synchronized.\nprivate-test: Canonical skill changed locally and was preserved (1 destination: codex/work)\n");
       const failedState = JSON.parse(await readFile(join(root, "client/state.json"), "utf8"));
       assert.equal(failedState.lastSync, completedSync, "lastSync remains the last complete synchronization");
-      assert.equal(failedState.lastError, "private-test at codex/work: Canonical skill changed locally and was preserved");
+      assert.equal(failedState.lastError, "private-test: Canonical skill changed locally and was preserved (1 destination: codex/work)");
     } finally {
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
       await new Promise<void>((resolve) => listener.close(() => resolve()));
