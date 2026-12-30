@@ -1137,6 +1137,8 @@ test("an excluded profile stays valid after its folder becomes shared with anoth
   assert.equal(await exclude("work"),200);
   assert.equal(await exclude("work","unknown"),400);
   assert.equal(await exclude(),200);
+  const many = await report({path:"/tmp/agents",aliases:Array.from({length:100},(_,index) => ({profile:`p${index}`,path:"/tmp/agents"}))});
+  assert.equal(many.response.status,200,"every profile that was once its own agent fits as an alias");
 });
 
 test("receipts require every enabled agent and native limits do not remove desired instructions", async () => {

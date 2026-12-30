@@ -401,8 +401,8 @@ function validateAgents(agents: unknown): asserts agents is Device["agents"] {
     if (agent.detection !== undefined && !["installation", "configuration"].includes(agent.detection)) throw httpError(400, "Invalid agent detection evidence.");
     if (agent.detectionPath !== undefined && !valid(agent.detectionPath, 2048)) throw httpError(400, "Invalid agent detection path.");
     if (agent.aliases !== undefined) {
-      if (!Array.isArray(agent.aliases) || agent.aliases.length > 50)
-        throw httpError(400, "Agent aliases must be an array of at most 50 aliases.");
+      if (!Array.isArray(agent.aliases) || agent.aliases.length > 100)
+        throw httpError(400, "Agent aliases must be an array of at most 100 aliases.");
       for (const alias of agent.aliases)
         if (!alias || !valid(alias.profile, 200) || !valid(alias.path, 2048))
           throw httpError(400, "An agent alias has invalid fields.");
