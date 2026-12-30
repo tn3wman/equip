@@ -1710,19 +1710,67 @@ function unreadableOnce(target: string, method: "readlink" | "realpath" = "readl
   return () => { set(real); assert.ok(failed, "The path was read"); };
 }
 
-test("an excluded agent is not updated when its link cannot be read", async t => {
-  for (const method of ["readlink", "realpath"] as const) await t.test(method, async t => {
+const permissionsApply = process.platform !== "win32" && process.getuid?.() !== 0;
+
+/** Runs one pass while a folder refuses access. */
+async function denied<T>(path: string, run: () => Promise<T>) {
+  await chmod(path, 0);
+  try { return await run(); } finally { await chmod(path, 0o755); }
+}
+
+test("an excluded agent that cannot be checked is not updated, and other skills still are", async t => {
+  for (const cause of ["link", "folder", "store", "permission"] as const) await t.test(cause, { skip: cause === "permission" && !permissionsApply }, async t => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-unreadable-")));
     t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, "real-state"));
+    await symlink(join(root, "real-state"), join(root, "state"), "junction");
     const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
-    const read = () => Promise.all(agents.map(agent => readFile(join(agent.path, "demo/SKILL.md"), "utf8")));
+    const read = (name: string) => Promise.all(agents.map(agent => readFile(join(agent.path, name, "SKILL.md"), "utf8")));
+    const other = { ...skill("other"), id: "s2", name: "other" };
+    await synchronize(desired([skill("one"), other]), agents, home);
+    const update = { ...desired([skill("two", "r2"), other]), generation: 2, excludedAgents: [{ agent: "opencode" }] };
+    const pass = async () => (await synchronize(update, agents, home)).map(receipt => receipt.status);
+    if (cause === "permission") assert.deepEqual(await denied(agents[1].path, pass), ["failed", "synchronized"]);
+    else {
+      const restore = cause === "link" ? unreadableOnce(join(agents[1].path, "demo"))
+        : unreadableOnce(cause === "folder" ? agents[1].path : join(home, "skills/demo"), "realpath");
+      try { assert.deepEqual(await pass(), ["failed", "synchronized"]); } finally { restore(); }
+    }
+    assert.deepEqual(await read("demo"), ["one", "one"]);
+    assert.deepEqual(await pass(), ["synchronized", "synchronized"]);
+    assert.deepEqual([await read("demo"), await read("other")], [["two", "one"], ["other", "other"]]);
+  });
+});
+
+test("a failed pass has finished writing the store before it returns", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-finished-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agent = { id: "codex", path: join(root, "agents") };
+  const large = { ...skill("two", "r2"), files: [...Array.from({ length: 200 }, (_, index) => ({ path: `notes/${index}.md`, content: "note" })), ...skill("two").files] };
+  await synchronize(desired([skill("one")]), [agent], home);
+  await synchronize({ ...desired([skill("one")]), generation: 2, excludedAgents: [{ agent: "codex" }] }, [agent], home);
+  const restore = unreadableOnce(join(agent.path, "demo"));
+  try { assert.equal((await synchronize({ ...desired([large]), generation: 3 }, [agent], home))[0].status, "failed"); }
+  finally { restore(); }
+  assert.deepEqual(await readdir(join(home, "skills")), ["demo"]);
+  assert.equal(readFileSync(join(home, "skills/demo/SKILL.md"), "utf8"), "two");
+});
+
+test("an agent folder that refuses access keeps its record until the skill can be removed", { skip: !permissionsApply }, async t => {
+  for (const mode of [0, 0o555]) await t.test(mode.toString(8), async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "equip-removal-denied-")));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
     await synchronize(desired([skill("one")]), agents, home);
-    const update = { ...desired([skill("two", "r2")]), generation: 2, excludedAgents: [{ agent: "opencode" }] };
-    const restore = unreadableOnce(method === "readlink" ? join(agents[1].path, "demo") : agents[1].path, method);
-    try { await assert.rejects(synchronize(update, agents, home), /EIO/); } finally { restore(); }
-    assert.deepEqual(await read(), ["one", "one"]);
-    await synchronize(update, agents, home);
-    assert.deepEqual(await read(), ["two", "one"]);
+    const removal = { ...desired([]), generation: 2 };
+    await chmod(agents[1].path, mode);
+    let statuses: string[];
+    try { statuses = (await synchronize(removal, agents, home)).map(receipt => receipt.status); }
+    finally { await chmod(agents[1].path, 0o755); }
+    assert.deepEqual(statuses, ["synchronized", "failed"]);
+    assert.equal(await readFile(join(agents[1].path, "demo/SKILL.md"), "utf8"), "one");
+    await synchronize(removal, agents, home);
+    assert.deepEqual([await readdir(agents[0].path), await readdir(agents[1].path), await readdir(join(home, "skills"))], [[], [], []]);
   });
 });
 
@@ -1744,8 +1792,8 @@ test("a skill that cannot be checked for removal does not stop the others, and i
 
 test("removing a skill deletes its store only as Equip left it, or once an edit is archived", async t => {
   for (const kind of ["link", "copy"] as const)
-    for (const change of ["none", "edited before its check", "edited after its check", "unreadable", "missing"] as const) {
-      if (change === "unreadable" && (kind === "link" || process.platform === "win32" || process.getuid?.() === 0)) continue;
+    for (const change of ["none", "edited before its check", "edited after its check", "unreadable", "missing", "linked elsewhere"] as const) {
+      if (change === "unreadable" && (kind === "link" || !permissionsApply)) continue;
       await t.test(`${kind}, ${change}`, async t => {
         const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-removal-")));
         t.after(() => rm(root, { recursive: true, force: true }));
@@ -1759,6 +1807,11 @@ test("removing a skill deletes its store only as Equip left it, or once an edit 
         await writeFile(join(agent.path, "last/SKILL.md"), "edit");
         if (change === "unreadable") await chmod(file, 0);
         if (change === "missing") await rm(store, { recursive: true });
+        if (change === "linked elsewhere") {
+          await rename(store, join(root, "mine"));
+          await writeFile(join(root, "mine/notes.txt"), "private");
+          await symlink(join(root, "mine"), store, "junction");
+        }
         const archived: Array<string | undefined> = [];
         const receipts = await synchronizeRaw({ ...desired([]), generation: 2, resolutions: { "s0:codex": "replace", "s2:codex": "replace" } }, [agent], home,
           async ({ skillId, files }) => {
@@ -1767,11 +1820,12 @@ test("removing a skill deletes its store only as Equip left it, or once an edit 
               await writeFile(file, "my edit");
           });
         const status = receipts.find(receipt => receipt.skillId === "s1")?.status;
-        const reported = kind === "link" && ["edited before its check", "missing"].includes(change);
+        const reported = kind === "link" && ["edited before its check", "missing", "linked elsewhere"].includes(change);
         assert.equal(status, reported ? "conflicted" : "synchronized");
         assert.equal(!!await lstat(join(agent.path, "demo")).catch(() => null), reported);
         assert.equal(!!await lstat(store).catch(() => null), change !== "missing" && (reported || change === "unreadable"));
         assert.deepEqual(archived, !reported && change.startsWith("edited") ? ["my edit"] : []);
+        if (change === "linked elsewhere") assert.equal(await readFile(join(root, "mine/notes.txt"), "utf8"), "private");
       });
     }
 });
@@ -1837,10 +1891,8 @@ test("finishing an interrupted removal takes only the installation that was reco
       await mkdir(at.copy);
       await edit(at.copy);
     }, "kept"],
-    ...(process.platform === "win32" || process.getuid?.() === 0 ? [] : [["a link that cannot be reached at first", "link", async at => {
-      await chmod(at.old, 0);
-      try { assert.ok((await at.sync()).every(receipt => receipt.status === "failed")); }
-      finally { await chmod(at.old, 0o755); }
+    ...(!permissionsApply ? [] : [["a link that cannot be reached at first", "link", async at => {
+      assert.ok((await denied(at.old, at.sync)).every(receipt => receipt.status === "failed"));
     }, "removed"] satisfies (typeof cases)[number]]),
     ["a link that cannot be read at first", "link", async at => {
       const restore = unreadableOnce(at.copy);
