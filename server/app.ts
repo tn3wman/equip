@@ -26,6 +26,7 @@ import type {
   Workspace,
 } from "../shared/types.ts";
 import { instructionEnabled, instructionKey } from "../shared/instructions.ts";
+import { findVersion, noteLimit, previousVersion, type HistoryEntry } from "../shared/history.ts";
 import { discoverSkills, fetchSkillSafety } from "../shared/discovery.ts";
 import { skillArchive } from "../shared/archive.ts";
 import { demoCatalog } from "./catalog.ts";
@@ -44,7 +45,7 @@ import {
   type LibrarySnapshotSkill,
 } from "../shared/library.ts";
 
-import { readWorkspace, readWorkspaceWithOptions, writeWorkspace, migrateWorkspaces } from "./workspace-store.ts";
+import { readVersionFiles, readWorkspace, readWorkspaceWithOptions, writeWorkspace, migrateWorkspaces } from "./workspace-store.ts";
 import { PollCache } from "./poll-cache.ts";
 import { updateHeartbeat } from "./heartbeat.ts";
 import { hydrateDeviceFiles } from "./device-files.ts";
@@ -1998,6 +1999,79 @@ export async function createApp(
     req.deviceId = row.device_id;
     next();
   };
+  const historyItems = (workspace: Workspace) => [
+    ...workspace.skills.map(item => ({ kind: "skill" as const, name: item.name, aliases: [item.id, item.name], item })),
+    ...(workspace.instructions ?? []).map(item => ({ kind: "instructions" as const, name: item.title,
+      aliases: [item.id, item.title, item.filename], item })),
+  ];
+  const historyItem = (workspace: Workspace, name: string) => {
+    const matches = historyItems(workspace).filter(entry =>
+      entry.aliases.some(alias => alias.toLowerCase() === name.toLowerCase()));
+    if (!matches.length) throw httpError(404, `No skill or instructions named ${name}.`);
+    if (matches.length > 1) throw httpError(409, `Several documents are named ${name}. Use an ID: ${matches.map(entry => entry.item.id).join(", ")}.`);
+    return matches[0];
+  };
+  const historyEntries = ({ kind, name, item }: ReturnType<typeof historyItem>): HistoryEntry[] => {
+    const current = item.versions.find(version => version.revision === item.revision);
+    return item.versions.map(version => ({ kind, name, id: version.id, revision: version.revision, createdAt: version.createdAt,
+      message: version.message, ...(version.note ? { note: version.note } : {}), current: version === current }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  };
+  const accountMetadata = async (accountId: string) => {
+    const row = await db.get<{workspace:string}>("SELECT workspace FROM accounts WHERE id=?", accountId);
+    if (!row) throw httpError(401, "invalid_token");
+    return JSON.parse(row.workspace) as Workspace;
+  };
+  app.get("/api/device/history", deviceIdentityAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const entries = historyItems(await accountMetadata(req.accountId!)).flatMap(historyEntries);
+      res.json(entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+    } catch (error) { next(error); }
+  });
+  app.get("/api/device/history/:name", deviceIdentityAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      res.json(historyEntries(historyItem(await accountMetadata(req.accountId!), String(req.params.name))));
+    } catch (error) { next(error); }
+  });
+  app.get("/api/device/history/:name/diff", deviceIdentityAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const metadata = await accountMetadata(req.accountId!);
+      const { item } = historyItem(metadata, String(req.params.name));
+      const select = (value: unknown) => {
+        const version = findVersion(item.versions, String(value));
+        if (!version) throw httpError(404, `Revision ${String(value)} was not found, or matches several revisions.`);
+        return version;
+      };
+      const version = select(req.query.revision ?? item.revision);
+      const base = req.query.from === undefined ? previousVersion(item.versions, version) : select(req.query.from);
+      const [after, before = []] = await readVersionFiles(db, req.accountId!, base ? [version, base] : [version]);
+      res.json({ revision: version.revision, from: base?.revision, before, after });
+    } catch (error) { next(error); }
+  });
+  app.post(
+    "/api/device/history/:name/note",
+    deviceIdentityAuth,
+    workspaceHandler(async (req: AuthedRequest, res, next) => {
+      try {
+        const device = req.workspace!.devices.find(entry => entry.id === req.deviceId)!;
+        if (!device.localSync?.enabled) throw httpError(403, "Local publishing is disabled for this computer, so it can't describe changes.");
+        const { item, name, kind } = historyItem(req.workspace!, String(req.params.name));
+        const unpublished: unknown[] = Array.isArray(req.body?.unpublished) ? req.body.unpublished : [];
+        if (unpublished.includes(kind === "skill" ? name : item.id))
+          throw httpError(409, `This computer could not publish its edit to ${name}, so no reason was recorded. ${device.localSync.error ?? "Check equip status."}`);
+        const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
+        if (!note || note.length > noteLimit) throw httpError(400, `A note needs 1 to ${noteLimit} characters.`);
+        const waiting = device.receipts.find(receipt => receipt.skillId === item.id && receipt.status !== "synchronized");
+        if (waiting) throw httpError(409, `The ${waiting.agent} copy of ${name} is ${waiting.status}, so no reason was recorded. ${waiting.message ?? "Check equip status."}`);
+        const version = item.versions.find(entry => entry.revision === item.revision);
+        if (version?.publishedBy !== device.id)
+          throw httpError(409, `This computer did not publish the current revision of ${name}, so no reason was recorded. Its latest change is: ${version?.message ?? "none"}.`);
+        version.note = note;
+        await saveWorkspace(db, req.accountId!, req.workspace!);
+        res.json({ name, revision: version.revision });
+      } catch (error) { next(error); }
+    }),
+  );
   app.delete(
     "/api/device/skills/:id",
     deviceIdentityAuth,
@@ -2044,7 +2118,7 @@ export async function createApp(
           document.revision = rev;
           document.updatedAt = iso();
           document.versions.unshift({ id: id("version"), revision: rev, createdAt: iso(),
-            message: `Published local edit from ${device.name}`, files: clone(files) });
+            message: `Published local edit from ${device.name}`, publishedBy: device.id, files: clone(files) });
           bump(req.workspace!);
           activity(req.workspace!, { type: "publish", title: `${document.title} published from ${device.name}`,
             description: `Revision ${rev} is ready for connected devices.`, status: "pending",
@@ -2154,7 +2228,7 @@ export async function createApp(
           skill.revision = rev;
           skill.updatedAt = iso();
           skill.draft = undefined;
-          skill.versions.unshift({ id: id("version"), revision: rev, createdAt: iso(), message: `Published from ${device.name}`, files: clone(files) });
+          skill.versions.unshift({ id: id("version"), revision: rev, createdAt: iso(), message: `Published from ${device.name}`, publishedBy: device.id, files: clone(files) });
           bump(workspace);
           activity(workspace, { type: "publish", title: `${skill.title} received from ${device.name}`, description: `Revision ${rev} is ready for connected destinations.`, status: "pending", deviceId: device.id, skillId: skill.id });
         }

@@ -77,6 +77,22 @@ export async function writeWorkspace(store: Store, accountId: string, workspace:
     await store.run("DELETE FROM skill_bundles WHERE account_id=? AND NOT EXISTS (SELECT 1 FROM json_each(?) ref WHERE ref.value=skill_bundles.hash)", accountId, references);
 }
 
+async function loadBundles(store: Store, accountId: string, needed: Iterable<string>) {
+  const bundles = new Map<string, SkillFile[]>();
+  const hashes = [...new Set(needed)];
+  if (!hashes.length) return bundles;
+  const rows = await store.all<{hash:string;files:string}>(`SELECT hash,files FROM skill_bundles WHERE account_id=? AND hash IN (${hashes.map(() => "?").join(",")})`, accountId, ...hashes);
+  for (const row of rows) bundles.set(row.hash, JSON.parse(row.files));
+  for (const hash of hashes) if (!bundles.has(hash)) throw new Error("A saved skill bundle is unavailable.");
+  return bundles;
+}
+
+/** File contents of the given stored versions, in order, without loading any others. */
+export async function readVersionFiles(store: Store, accountId: string, versions: StoredFiles[]) {
+  const bundles = await loadBundles(store, accountId, versions.flatMap(version => version.filesBundle ?? []));
+  return versions.map(version => version.filesBundle ? bundles.get(version.filesBundle)! : version.files);
+}
+
 export interface ReadWorkspaceOptions {
   devices?: boolean;
   bundles?: "all" | "dashboard" | "desired";
@@ -111,13 +127,7 @@ export async function readWorkspaceWithOptions(store: Store, accountId: string, 
       if (bundleMode === "all" && owner.draftBundle) needed.add(owner.draftBundle);
     }
   }
-  const bundles = new Map<string, SkillFile[]>();
-  if (needed.size) {
-    const hashes = [...needed];
-    const rows = await store.all<{hash:string;files:string}>(`SELECT hash,files FROM skill_bundles WHERE account_id=? AND hash IN (${hashes.map(() => "?").join(",")})`, accountId, ...hashes);
-    for (const row of rows) bundles.set(row.hash, JSON.parse(row.files));
-    for (const hash of hashes) if (!bundles.has(hash)) throw new Error("A saved skill bundle is unavailable.");
-  }
+  const bundles = await loadBundles(store, accountId, needed);
   for (const item of [...workspace.skills, ...(workspace.instructions ?? []), ...(workspace.retiredSkills ?? []), ...(workspace.retiredInstructions ?? [])]) {
     for (const owner of [item, ...item.versions, ...("proposal" in item && item.proposal ? [item.proposal] : [])] as StoredFiles[]) {
       for (const field of ["files", "draft"] as const) {

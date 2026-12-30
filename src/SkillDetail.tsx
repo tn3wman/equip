@@ -37,6 +37,8 @@ import type { SkillSafety } from "../shared/types";
 import { SafetyBadge, SafetyReport } from "./Safety";
 import { conflictInstallations } from "./sync-state";
 import SkillSyncReview from "./SkillSyncReview";
+import VersionChanges from "./VersionChanges";
+import { withCurrentNotes } from "../shared/history";
 
 export default function SkillDetail({
   skill,
@@ -63,6 +65,7 @@ export default function SkillDetail({
   close.current = onClose;
   const [tab, setTab] = useState(initialTab);
   const [previewVersion,setPreviewVersion] = useState<Skill["versions"][number]>();
+  const [changes,setChanges] = useState<Skill["versions"][number]>();
   const [file, setFile] = useState("SKILL.md");
   const [actual, setActual] = useState<Skill>();
   const [loading, setLoading] = useState(false);
@@ -656,7 +659,7 @@ export default function SkillDetail({
                   published version.
                 </div>
               )}
-              {data.versions.map((v) => (
+              {withCurrentNotes(data.versions, skill.versions).map((v) => (
                 <div className="version-row" key={v.id}>
                   <span className="version-dot" />
                   <div>
@@ -664,7 +667,9 @@ export default function SkillDetail({
                     <span>
                       <code>{revision(v.revision)}</code> · {ago(v.createdAt)}
                     </span>
+                    {v.note && <span className="version-note">{v.note}</span>}
                   </div>
+                  <button className="button small" disabled={!v.files.length} onClick={()=>setChanges(v)}>Changes</button>
                   <button className="button small" disabled={!v.files.length} onClick={()=>{setPreviewVersion(v);setTab("instructions");setFile("SKILL.md");}}>Inspect files</button>
                   <a className="button small" href={`/api/skills/${skill.id}/export?revision=${encodeURIComponent(v.revision)}`}><ArrowDownToLine size={13} />Download</a>
                   {v.revision === skill.revision ? (
@@ -683,6 +688,7 @@ export default function SkillDetail({
                   )}
                 </div>
               ))}
+              {changes && <VersionChanges title={skill.title} versions={data.versions} version={changes} onClose={() => setChanges(undefined)} />}
               {!data.versions.length && (
                 <p className="muted-copy">
                   Publish your draft to create the first version.

@@ -24,6 +24,8 @@ Use the dashboard to inspect installation results, resolve local changes, publis
 
 When local publishing is enabled, editing a managed global instruction file publishes it to your other computers. Conflicting local versions stay preserved for review.
 
+Equip keeps every published revision of a skill or instruction file, with its time and source computer. After an edit, `equip note <name> "why"` publishes it and records the reason. `equip history` lists recent changes from any connected computer, `equip history <name>` lists one item's revisions, and `equip history <name> --diff [REV] [--from REV]` shows what changed. The dashboard's version history shows the same reasons and changes, and rolls back. Name instructions by title or as `AGENTS.md`.
+
 Use `equip local remove <skill-name>` on a connected computer to delete a skill from Equip. Automatic sync removes unchanged managed installations on other computers as they reconnect. Edited and preexisting files remain preserved for review. This explicit command also works when automatic local publishing is disabled.
 
 If a CLI update fails, `equip status` reports `lastUpdateError`. Skills continue syncing with the installed CLI.

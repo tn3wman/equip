@@ -748,7 +748,7 @@
 }
 .instruction-history > div {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: start;
   gap: 14px;
   padding: 12px 0;
@@ -1425,7 +1425,7 @@
     margin: 0;
   }
   .instruction-history > div {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
   }
   .instruction-history details {
     grid-column: 1 / -1;

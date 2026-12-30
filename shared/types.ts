@@ -15,6 +15,10 @@ export interface Version {
   revision: string;
   createdAt: string;
   message: string;
+  /** The computer that published its own edit. Absent for dashboard, upstream and recovered versions. */
+  publishedBy?: string;
+  /** Why the change was made, recorded by the computer that published it. */
+  note?: string;
   files: SkillFile[];
 }
 export interface Target {
