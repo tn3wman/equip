@@ -1831,9 +1831,9 @@ test("an excluded agent keeps its revision when Equip's own folders were moved o
     await pass([], 3);
     assert.equal(await read(1), "one");
   });
-  for (const through of ["link", "physical path"] as const) for (const access of ["readable", "denied"] as const) await t.test(`store deleted, home by ${through}, agent folder ${access}`, { skip: access === "denied" && !permissionsApply }, async t => {
+  for (const deleted of ["skills/demo", "skills"]) for (const through of ["link", "physical path"] as const) for (const access of ["readable", "denied"] as const) await t.test(`${deleted} deleted, home by ${through}, agent folder ${access}`, { skip: access === "denied" && !permissionsApply }, async t => {
     const { real, agents, pass, read } = await setup(t, 0, through === "link");
-    await rm(join(real, "skills/demo"), { recursive: true });
+    await rm(join(real, deleted), { recursive: true });
     const update = () => pass([skill("two", "r2")], 2);
     assert.deepEqual(await (access === "denied" ? denied(agents[1].path, update) : update()), ["failed"]);
     assert.ok(!existsSync(join(real, "skills/demo")));
@@ -1842,6 +1842,21 @@ test("an excluded agent keeps its revision when Equip's own folders were moved o
     assert.deepEqual(await pass([skill("two", "r2")], 4), ["synchronized"]);
     assert.deepEqual([await read(0), await read(1)], ["two", "one"]);
   });
+});
+
+test("removing a skill also removes a store that only links back to the agent's folder", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-loop-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agent = { id: "codex", path: join(root, "agents") };
+  const store = join(home, "skills/demo"), installed = join(agent.path, "demo");
+  await synchronize(desired([skill("one")]), [agent], home);
+  await rm(installed);
+  await rename(store, installed);
+  await symlink(installed, store, "junction");
+  await synchronize({ ...desired([]), generation: 2, resolutions: { "s1:codex": "replace" } }, [agent], home);
+  assert.equal(await lstat(store).catch(() => null), null);
+  assert.equal((await synchronize({ ...desired([skill("two", "r2")]), generation: 3 }, [agent], home))[0].status, "synchronized");
+  assert.equal(await readFile(join(installed, "SKILL.md"), "utf8"), "two");
 });
 
 test("a failed pass has finished writing the store before it returns", async t => {

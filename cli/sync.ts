@@ -220,6 +220,12 @@ const present = (path: string) => lstat(path).catch(ifAbsent(null));
 /** The one spelling of a folder that links are compared by. */
 const physical = (path: string) => realpath(path).catch(() => resolve(path));
 
+/** Where a path leads, or would lead if what is missing were put back. */
+async function location(path: string): Promise<string> {
+  return await realpath(path).catch(ifAbsent(undefined)) ??
+    (dirname(path) === path ? path : join(await location(dirname(path)), basename(path)));
+}
+
 async function linkTarget(path: string) {
   return resolve(await realpath(dirname(path)), await readlink(path));
 }
@@ -227,7 +233,7 @@ async function linkTarget(path: string) {
 async function pointsTo(path: string, expected: string) {
   const info = await present(path);
   return !!info?.isSymbolicLink() &&
-    await linkTarget(path) === (await realpath(expected).catch(ifAbsent(undefined)) ?? await directoryEntry(expected));
+    await linkTarget(path) === await location(resolve(expected));
 }
 
 /** One name per directory entry, however its folder is reached. */
@@ -1473,16 +1479,15 @@ export async function synchronize(
     // Different spellings can refer to the same store (e.g. /var and
     // /private/var on macOS). Protect the physical source of observed links,
     // and keep a folder whenever a recorded path that no longer resolves could mean it.
-    const locate = (path: string) => realpath(path).catch(() => undefined);
     const used = new Set<string>(), unlocated = new Set<string>();
     for (const path of new Set([...protectedCanonicals, ...Object.values(next.installs).map((entry) => entry.canonicalPath)])) {
       if (!path) continue;
-      const source = await locate(path);
+      const source = await realpath(path).catch(() => undefined);
       used.add(source ?? resolve(path));
       if (!source) unlocated.add(basename(path));
     }
     const unusedSource = async (path: string) => {
-      const source = await locate(path);
+      const source = await location(resolve(path)).catch(() => undefined);
       return source && !used.has(source) && !unlocated.has(basename(path)) ? source : undefined;
     };
     for (const [path, { skillId, known }] of canonicalGcCandidates) {
