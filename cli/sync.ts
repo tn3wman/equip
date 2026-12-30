@@ -209,12 +209,12 @@ async function present(path: string) {
 const physical = (path: string) => realpath(path).catch(() => resolve(path));
 
 async function linkTarget(path: string) {
-  return resolve(await realpath(dirname(path)), await readlink(path).catch(() => ""));
+  return resolve(await realpath(dirname(path)), await readlink(path));
 }
 
 async function pointsTo(path: string, expected: string) {
   const info = await lstat(path).catch(() => null);
-  return !!info?.isSymbolicLink() && await linkTarget(path) === await physical(expected);
+  return !!info?.isSymbolicLink() && await linkTarget(path).catch(() => undefined) === await physical(expected);
 }
 
 /** One name per directory entry, however its folder is reached. */
@@ -1298,7 +1298,7 @@ export async function synchronize(
     >();
     const protectedCanonicals = new Set<string>();
     // Folders whose last installation was removed, with the content checked then.
-    const canonicalGcCandidates = new Map<string, Record<string, string> | undefined>();
+    const canonicalGcCandidates = new Map<string, Record<string, string>>();
     for (const [key, old] of Object.entries(ledger.installs))
       if (!wanted.has(key)) {
         if (excludedDestination(desired, old)) continue;
@@ -1356,13 +1356,15 @@ export async function synchronize(
         let current = oldInfo.isSymbolicLink()
           ? { files: [], hashes: { ".": "symlink" } }
           : await snapshot(old.path);
-        if (managedLink && old.canonicalPath) {
+        let stored: Record<string, string> | undefined;
+        if (old.canonicalPath) {
           let canonicalSnapshot = removalCanonicalSnapshots.get(old.canonicalPath);
           if (!canonicalSnapshot) {
             canonicalSnapshot = snapshot(old.canonicalPath);
             removalCanonicalSnapshots.set(old.canonicalPath, canonicalSnapshot);
           }
-          current = await canonicalSnapshot;
+          stored = (await canonicalSnapshot).hashes;
+          if (managedLink) current = await canonicalSnapshot;
         }
         // Another agent's update may have moved the store past this entry's revision.
         const store = await canonicals.get(old.skillId)?.catch(() => undefined);
@@ -1398,8 +1400,7 @@ export async function synchronize(
             }
           }
           await rm(old.path, { recursive: true, force: true });
-          if (old.canonicalPath) canonicalGcCandidates.set(old.canonicalPath,
-            managedLink ? current.hashes : canonicalGcCandidates.get(old.canonicalPath));
+          if (old.canonicalPath && stored) canonicalGcCandidates.set(old.canonicalPath, stored);
           delete next.installs[key];
           receipts.push({
             skillId: old.skillId,
@@ -1466,7 +1467,7 @@ export async function synchronize(
     for (const [path, checked] of canonicalGcCandidates) {
       const source = await physical(path);
       if (referenced.has(source) || protectedSources.has(source)) continue;
-      if (checked && differs((await snapshot(path)).hashes, checked)) continue;
+      if (differs((await snapshot(path)).hashes, checked)) continue;
       await rm(path, { recursive: true, force: true });
     }
     // A released (preserved or imported) installation can still be a link to
@@ -1508,10 +1509,10 @@ export async function synchronize(
       for (const snapshotDir of await readdir(join(retainedRoot,skillDir.name),{withFileTypes:true}).catch(()=>[])) if (snapshotDir.isDirectory()) {
         const path=join(retainedRoot,skillDir.name,snapshotDir.name);
         if (referenced.has(await physical(path))) continue;
-        // The folder name starts with the revision Equip stored, so an edit shows as a mismatch.
+        // The folder name is the revision Equip stored, with an id when that name was taken, so an edit shows as a mismatch.
         // A released link can still lead to it, so an edit is removed only as it was archived.
         const { files, hashes } = await snapshot(path), archived = archivedSources.get(path);
-        if (!(archived && !differs(hashes, archived)) && portableFilesRevision(files) !== snapshotDir.name.split(".")[0]) continue;
+        if (!(archived && !differs(hashes, archived)) && portableFilesRevision(files) !== snapshotDir.name.replace(/\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, "")) continue;
         await rm(path,{recursive:true,force:true});
       }
     return receipts;
