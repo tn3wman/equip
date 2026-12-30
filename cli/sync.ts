@@ -1081,7 +1081,9 @@ export async function synchronize(
       } catch (error) {
         // Only this skill waits; the others in the pass go on.
         await rm(stage,{recursive:true,force:true}).catch(() => {});
-        if (!entry.observed) unchecked.push({ entry, error });
+        // An observed installation usually has its own source, but older versions could record the store.
+        const folder = dirname(resolve(entry.canonicalPath)), stores = join(home, "skills");
+        if (!entry.observed || folder === resolve(stores) || folder === await physical(stores)) unchecked.push({ entry, error });
         continue;
       }
       if (process.platform === "win32") {

@@ -1909,6 +1909,33 @@ test("an excluded agent's copy that cannot be saved holds back only that skill",
     });
 });
 
+test("an observed installation holds back an update only when it follows the store", { skip: !permissionsApply }, async t => {
+  for (const source of ["store", "elsewhere"] as const) await t.test(source, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "equip-observed-excluded-")));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+    const other = { ...skill("other"), id: "s2", name: "other" };
+    await synchronize(desired([skill("one")]), agents, home);
+    // Older versions recorded a link they found in place as observed, with wherever it led as its source.
+    const ledgerPath = join(home, "ledger.json"), ledger = JSON.parse(await readFile(ledgerPath, "utf8"));
+    const entry = ledger.installs[Object.keys(ledger.installs).find(key => key.includes("opencode"))!];
+    entry.observed = true;
+    if (source === "elsewhere") {
+      entry.canonicalPath = join(root, "mine/demo");
+      await cp(join(home, "skills/demo"), entry.canonicalPath, { recursive: true });
+      await rm(entry.path);
+      await symlink(entry.canonicalPath, entry.path);
+    }
+    await writeFile(ledgerPath, JSON.stringify(ledger));
+    await chmod(agents[1].path, 0o555);
+    try {
+      const receipts = await synchronize({ ...desired([skill("two", "r2"), other]), generation: 2, excludedAgents: [{ agent: "opencode" }] }, agents, home);
+      assert.deepEqual(receipts.map(receipt => receipt.status), [source === "store" ? "failed" : "synchronized", "synchronized"]);
+      assert.equal(await readFile(join(agents[1].path, "demo/SKILL.md"), "utf8"), "one");
+    } finally { await chmod(agents[1].path, 0o755); }
+  });
+});
+
 test("removing a skill also removes a store that only links back to the agent's folder", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-loop-")));
   t.after(() => rm(root, { recursive: true, force: true }));
