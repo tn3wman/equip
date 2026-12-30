@@ -1699,7 +1699,7 @@ test("an edit made while an old copy waits to be removed is archived", { skip: p
 
 test("finishing an interrupted removal takes only the installation that was recorded", async t => {
   const edit = (path: string) => writeFile(join(path, "SKILL.md"), "my edit");
-  type Folders = { copy: string; old: string; shared: string; root: string };
+  type Folders = { copy: string; old: string; shared: string; root: string; sync: () => ReturnType<typeof synchronize> };
   const cases: Array<[string, "link" | "copy" | "retained", (at: Folders) => Promise<unknown>, "removed" | "archived" | "kept"]> = [
     ["an unchanged link", "link", async () => {}, "removed"],
     ["an unchanged copy", "copy", async () => {}, "removed"],
@@ -1713,18 +1713,37 @@ test("finishing an interrupted removal takes only the installation that was reco
       await mkdir(join(at.root, "mine"));
       await symlink(join(at.root, "mine"), at.copy, "junction");
     }, "kept"],
+    ["a link elsewhere in place of a copy", "copy", async at => {
+      await rm(at.copy, { recursive: true });
+      await mkdir(join(at.root, "mine"));
+      await symlink(join(at.root, "mine"), at.copy, "junction");
+    }, "kept"],
+    ["a link to the store in place of a copy", "copy", async at => {
+      await rm(at.copy, { recursive: true });
+      await symlink(join(at.root, "state/skills/demo"), at.copy, "junction");
+    }, "kept"],
+    ["a folder in place of a link", "link", async at => {
+      await rm(at.copy);
+      await mkdir(at.copy);
+      await edit(at.copy);
+    }, "kept"],
+    ...(process.platform === "win32" || process.getuid?.() === 0 ? [] : [["a link that cannot be reached at first", "link", async at => {
+      await chmod(at.old, 0);
+      try { assert.ok((await at.sync()).every(receipt => receipt.status === "failed")); }
+      finally { await chmod(at.old, 0o755); }
+    }, "removed"] satisfies (typeof cases)[number]]),
     ["a parent linked to the shared folder", "copy", async at => {
       await rename(at.old, `${at.old}-moved`);
       await symlink(at.shared, at.old, "junction");
     }, "kept"],
   ];
-  for (const [name, kind, change, outcome] of cases) await t.test(name, async t => {
+  for (const joining of [true, false]) for (const [name, kind, change, outcome] of cases) await t.test(`${name}, ${joining ? "joining" : "moving"}`, async t => {
     const base = await realpath(await mkdtemp(join(tmpdir(), "equip-join-recorded-")));
     t.after(() => rm(base, { recursive: true, force: true }));
     const root = join(base, "root"), home = join(root, "state");
     const shared = { id: "codex", path: join(root, "agents") }, old = { id: "opencode", path: join(root, "opencode") };
     const copy = join(old.path, "demo"), ledgerPath = join(home, "ledger.json"), journalPath = join(home, "transaction.json");
-    const after = [shared, { ...old, path: shared.path }];
+    const after = [shared, { ...old, path: joining ? shared.path : join(root, "opencode-new") }];
     await synchronize(desired([skill("one")]), [shared, old], home);
     if (kind === "copy") await asCopies(home, "opencode");
     if (kind === "retained")
@@ -1738,12 +1757,14 @@ test("finishing an interrupted removal takes only the installation that was reco
     });
     await synchronize({ ...desired([skill("one")]), generation: 3 }, after, home);
     const ledger = await readFile(ledgerPath, "utf8");
-    await rm(root, { recursive: true });
+    await rename(root, join(base, "after"));
     await rename(join(base, "before"), root);
+    if (!joining) await cp(join(base, "after/opencode-new"), join(root, "opencode-new"), { recursive: true, verbatimSymlinks: true });
     await writeFile(ledgerPath, ledger);
     await writeFile(journalPath, journal);
 
-    await change({ copy, old: old.path, shared: shared.path, root });
+    await change({ copy, old: old.path, shared: shared.path, root,
+      sync: () => synchronize({ ...desired([skill("one")]), generation: 4 }, after, home) });
     const archived: Array<string | undefined> = [];
     const receipts = await synchronizeRaw({ ...desired([skill("one")]), generation: 4 }, after, home,
       async ({ files }) => { archived.push(files.find(file => file.path === "SKILL.md")?.content); });
@@ -1765,6 +1786,41 @@ test("an edit made in an excluded agent's folder survives re-enabling it", async
   await synchronizeRaw({ ...desired([skill("one")]), generation: 3 }, [agent], home,
     async ({ files }) => { archived.push(files.find(file => file.path === "SKILL.md")?.content); });
   assert.deepEqual(archived, ["my edit"]);
+});
+
+test("excluding a second agent does not give it the first one's edits", async t => {
+  const root = await mkdtemp(join(tmpdir(), "equip-retained-separate-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+  const read = () => Promise.all(agents.map(agent => readFile(join(agent.path, "demo/SKILL.md"), "utf8")));
+  await synchronize(desired([skill("one")]), agents, home);
+  await synchronize({ ...desired([skill("one")]), generation: 2, excludedAgents: [{ agent: "opencode" }] }, agents, home);
+  await writeFile(join(agents[1].path, "demo/SKILL.md"), "my edit");
+  await synchronize({ ...desired([skill("one")]), generation: 3, excludedAgents: [{ agent: "opencode" }, { agent: "codex" }] }, agents, home);
+  assert.deepEqual(await read(), ["one", "my edit"]);
+  // The separate copy goes once nothing uses it, and the edited one is archived first.
+  await synchronize({ ...desired([skill("one")]), generation: 4 }, agents, home);
+  assert.deepEqual(await read(), ["one", "one"]);
+  assert.deepEqual(await readdir(join(home, "retained/skills/s1")), []);
+});
+
+test("an edit made after a folder was checked is not deleted with it", async t => {
+  const second = { ...skill("two"), id: "s2", name: "second" };
+  for (const removal of ["re-enabling", "removing"] as const) await t.test(removal, async t => {
+    const root = await mkdtemp(join(tmpdir(), "equip-late-edit-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = join(root, "state"), agent = { id: "codex", path: join(root, "agents") };
+    const both = desired([skill("one"), second]);
+    await synchronize(both, [agent], home);
+    if (removal === "re-enabling") await synchronize({ ...both, generation: 2, excludedAgents: [{ agent: "codex" }] }, [agent], home);
+    const first = await realpath(join(agent.path, "demo"));
+    if (removal === "re-enabling") await writeFile(join(first, "SKILL.md"), "my edit");
+    await writeFile(join(agent.path, "second/SKILL.md"), "my edit");
+    await synchronizeRaw(removal === "re-enabling" ? { ...both, generation: 3 }
+      : { ...desired([]), generation: 3, resolutions: { "s2:codex": "replace" } }, [agent], home,
+      async ({ skillId }) => { if (skillId === "s2") await writeFile(join(first, "SKILL.md"), "my later edit"); });
+    assert.equal(await readFile(join(first, "SKILL.md"), "utf8"), "my later edit");
+  });
 });
 
 test("an edited copy that moves into a shared folder can be reviewed, imported and replaced", async t => {
