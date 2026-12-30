@@ -9,6 +9,7 @@ import { api } from "./api";
 import { ago, Dialog, revision } from "./components";
 import SkillConflict from "./SkillConflict";
 import VersionChanges from "./VersionChanges";
+import { withCurrentNotes } from "../shared/history";
 
 type Props = { workspace: Workspace; refresh: () => Promise<void>; notify: (message: string) => void };
 type FullInstruction = Instructions;
@@ -200,7 +201,7 @@ export default function InstructionsPage({ workspace, refresh, notify }: Props) 
           <button className="button" onClick={() => void save()} disabled={!dirty || Boolean(busy)}><Save size={15} /> Save draft</button>
           <button className="button primary" onClick={() => void publish()} disabled={!content.trim() || Boolean(busy)}><Send size={15} /> Publish</button>
         </footer>
-        {historyOpen && <div className="instruction-history"><h2>Version history</h2>{document.versions.map((version) => <div key={version.id}><span><strong>{version.message || "Published version"}</strong><small>{ago(version.createdAt)} · {revision(version.revision)}</small>{version.note && <small>{version.note}</small>}</span><button onClick={() => setChanges(version)}>Changes</button><details><summary>Preview</summary><div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{version.files[0]?.content ?? ""}</ReactMarkdown></div></details><button onClick={() => void rollback(version.id)} disabled={Boolean(busy)}>Restore</button></div>)}</div>}
+        {historyOpen && <div className="instruction-history"><h2>Version history</h2>{withCurrentNotes(document.versions, workspaceDocument?.versions).map((version) => <div key={version.id}><span><strong>{version.message || "Published version"}</strong><small>{ago(version.createdAt)} · {revision(version.revision)}</small>{version.note && <small>{version.note}</small>}</span><button onClick={() => setChanges(version)}>Changes</button><details><summary>Preview</summary><div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{version.files[0]?.content ?? ""}</ReactMarkdown></div></details><button onClick={() => void rollback(version.id)} disabled={Boolean(busy)}>Restore</button></div>)}</div>}
         {changes && <VersionChanges title={document.title} versions={document.versions} version={changes} onClose={() => setChanges(undefined)} />}
       </section> : <section className="instruction-welcome"><FileText size={34} /><h2>One instruction set, every agent</h2><p>Equip publishes one global revision in each supported agent’s native instruction file.</p><button className="button primary" onClick={() => void create()}><Plus size={16} /> Create instructions</button></section>}
       <aside className="instruction-deployment" aria-label="Deployment locations">

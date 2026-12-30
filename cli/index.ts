@@ -748,7 +748,7 @@ async function main() {
     if (!s.token) throw new Error("Connect this computer first: equip connect");
     const call = <T>(path: string, init?: RequestInit) => request<T>(path, init, s.token, s.server || server);
     if (command === "history") console.log(await historyCommand(args, call));
-    else console.log(await noteCommand(args, equipHome, call, () => runSync(s), () => getDesired(equipHome, s.server || server, s.token!)));
+    else console.log(await noteCommand(args, call, () => runSync(s)));
     return;
   }
   if (command === "connect") {

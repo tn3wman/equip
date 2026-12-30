@@ -34,6 +34,10 @@ export function findVersion<T extends Pick<Version, "id" | "revision">>(versions
   return new Set(matches.map(item => item.revision)).size === 1 ? matches[0] : undefined;
 }
 
+/** Fetched versions with the reasons in the polled workspace, which can be added later. */
+export const withCurrentNotes = <T extends Version>(versions: T[], polled: Version[] = []) =>
+  versions.map(version => ({ ...version, note: polled.find(item => item.id === version.id)?.note ?? version.note }));
+
 const context = 3;
 function hunks(lines: DiffLine[]) {
   const shown = new Set<number>();

@@ -106,26 +106,34 @@ test("a computer records why it changed a skill or instructions, and every compu
     assert.match(range.output, /\n-Original\n\+Third\n/);
     assert.match((await cli(reader.home, ["history", "agents.md", "--diff"])).output, /\n\+Rule two\n/);
 
-    // Only a computer allowed to publish can describe a change, and never one it failed to publish.
+    // Only a computer allowed to publish can describe a change.
     assert.equal((await cli(reader.home, ["sync"])).code, 0);
     const denied = await cli(reader.home, ["note", "noted", "Not mine"]);
     assert.equal(denied.code, 1);
     assert.match(denied.output, /Local publishing is disabled/);
-    await writeFile(join(reader.home, "skills/noted/SKILL.md"), source.replace("Original", "Stray"));
-    const stray = await cli(reader.home, ["note", "noted", "Unpublished"]);
-    assert.equal(stray.code, 1);
-    assert.match(stray.output, /no reason was recorded/);
     assert.match((await cli(reader.home, ["history", "missing"])).output, /No skill or instructions named missing/);
     assert.equal((await cli(reader.home, ["history", "--diff"])).code, 1);
     assert.equal((await fetch(`${base}/api/device/history`)).status, 401);
     assert.equal(await readFile(skillPath, "utf8"), source.replace("Original", "Third"));
 
-    // An executable instruction file is compared with its mode.
+    // A new skill's first publication and a change to the executable status can be described too.
+    await mkdir(join(writer.home, "skills/fresh"));
+    await writeFile(join(writer.home, "skills/fresh/SKILL.md"), source.replace("name: noted", "name: fresh"));
+    const fresh = await cli(writer.home, ["note", "fresh", "First publication"]);
+    assert.equal(fresh.code, 0, fresh.output);
     if (process.platform !== "win32") {
       await chmod(rules, 0o755);
       const executable = await cli(writer.home, ["note", "AGENTS.md", "Executable"]);
       assert.equal(executable.code, 0, executable.output);
     }
+
+    // The dashboard publishing the same files again is a different change, even though the revision is the same.
+    const freshId = (await request("/api/workspace", undefined, "GET")).skills.find((skill: { name: string }) => skill.name === "fresh").id;
+    const [publication] = (await request(`/api/skills/${freshId}`, undefined, "GET")).versions;
+    await request(`/api/skills/${freshId}/rollback`, { versionId: publication.id });
+    const repeated = await cli(writer.home, ["note", "fresh", "Not this computer"]);
+    assert.equal(repeated.code, 1, repeated.output);
+    assert.match(repeated.output, /did not publish the current revision of fresh.*Rolled back/);
 
     // An edit made in an agent's own copy is a conflict, so the published revision keeps its reason.
     const installed = join(writer.home, "agents/.codex/AGENTS.md");
@@ -141,7 +149,7 @@ test("a computer records why it changed a skill or instructions, and every compu
     await request(`/api/skills/${draft.id}/publish`, { files: [{ path: "SKILL.md", content: source.replace("Original", "Elsewhere") }] });
     const replaced = await cli(writer.home, ["note", "noted", "Describes Third"]);
     assert.equal(replaced.code, 1, replaced.output);
-    assert.match(replaced.output, /differed from the revision now in Equip/);
+    assert.match(replaced.output, /did not publish the current revision of noted/);
 
     // A rollback repeats a revision. History lists it newest first, and the ID selects one publication.
     const { versions } = await request(`/api/skills/${draft.id}`, undefined, "GET");

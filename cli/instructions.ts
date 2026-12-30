@@ -33,7 +33,7 @@ async function atomicJson(path: string, value: unknown) {
   await writeFile(temp, JSON.stringify(value, null, 2), {mode:0o600});
   await renameReplacing(temp,path);
 }
-export async function snapshot(path: string, filename: InstructionFilename) {
+async function snapshot(path: string, filename: InstructionFilename) {
   const info = await lstat(path).catch(e => { if (e.code === 'ENOENT') return undefined; throw e; });
   if (!info) return {exists:false, files:[] as SkillFile[], hash:'', pointer:undefined as string|undefined};
   const resolved = await stat(path); // A dangling link is a failure, never an empty file.

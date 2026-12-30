@@ -2055,15 +2055,17 @@ export async function createApp(
       try {
         const device = req.workspace!.devices.find(entry => entry.id === req.deviceId)!;
         if (!device.localSync?.enabled) throw httpError(403, "Local publishing is disabled for this computer, so it can't describe changes.");
-        const { item } = historyItem(req.workspace!, String(req.params.name));
+        const { item, name } = historyItem(req.workspace!, String(req.params.name));
         const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
         if (!note || note.length > noteLimit) throw httpError(400, `A note needs 1 to ${noteLimit} characters.`);
+        const waiting = device.receipts.find(receipt => receipt.skillId === item.id && receipt.status !== "synchronized");
+        if (waiting) throw httpError(409, `The ${waiting.agent} copy of ${name} is ${waiting.status}, so no reason was recorded. ${waiting.message ?? "Check equip status."}`);
         const version = item.versions.find(entry => entry.revision === item.revision);
-        if (!version || req.body?.revision !== item.revision)
-          throw httpError(409, "The Equip revision changed. Run the command again after reviewing the new revision.");
+        if (version?.publishedBy !== device.id)
+          throw httpError(409, `This computer did not publish the current revision of ${name}, so no reason was recorded. Its latest change is: ${version?.message ?? "none"}.`);
         version.note = note;
         await saveWorkspace(db, req.accountId!, req.workspace!);
-        res.json({ revision: version.revision, note });
+        res.json({ name, revision: version.revision });
       } catch (error) { next(error); }
     }),
   );
@@ -2113,7 +2115,7 @@ export async function createApp(
           document.revision = rev;
           document.updatedAt = iso();
           document.versions.unshift({ id: id("version"), revision: rev, createdAt: iso(),
-            message: `Published local edit from ${device.name}`, files: clone(files) });
+            message: `Published local edit from ${device.name}`, publishedBy: device.id, files: clone(files) });
           bump(req.workspace!);
           activity(req.workspace!, { type: "publish", title: `${document.title} published from ${device.name}`,
             description: `Revision ${rev} is ready for connected devices.`, status: "pending",
@@ -2223,7 +2225,7 @@ export async function createApp(
           skill.revision = rev;
           skill.updatedAt = iso();
           skill.draft = undefined;
-          skill.versions.unshift({ id: id("version"), revision: rev, createdAt: iso(), message: `Published from ${device.name}`, files: clone(files) });
+          skill.versions.unshift({ id: id("version"), revision: rev, createdAt: iso(), message: `Published from ${device.name}`, publishedBy: device.id, files: clone(files) });
           bump(workspace);
           activity(workspace, { type: "publish", title: `${skill.title} received from ${device.name}`, description: `Revision ${rev} is ready for connected destinations.`, status: "pending", deviceId: device.id, skillId: skill.id });
         }

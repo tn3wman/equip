@@ -38,6 +38,7 @@ import { SafetyBadge, SafetyReport } from "./Safety";
 import { conflictInstallations } from "./sync-state";
 import SkillSyncReview from "./SkillSyncReview";
 import VersionChanges from "./VersionChanges";
+import { withCurrentNotes } from "../shared/history";
 
 export default function SkillDetail({
   skill,
@@ -658,7 +659,7 @@ export default function SkillDetail({
                   published version.
                 </div>
               )}
-              {data.versions.map((v) => (
+              {withCurrentNotes(data.versions, skill.versions).map((v) => (
                 <div className="version-row" key={v.id}>
                   <span className="version-dot" />
                   <div>
