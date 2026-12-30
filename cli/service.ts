@@ -70,7 +70,7 @@ export async function serviceDefinition(
       : join(equipHome, "runtime/node_modules/skills"));
   const pathEnvironmentNames =
     options.pathEnvironmentNames ??
-    (await getAgentPathEnvironmentNames(skillsRoot, home, environment));
+    (await getAgentPathEnvironmentNames(skillsRoot, home));
   const optionalEnvironment = [
     ["EQUIP_AGENT_HOME", environment.EQUIP_AGENT_HOME],
     ["EQUIP_TARGET", environment.EQUIP_TARGET],

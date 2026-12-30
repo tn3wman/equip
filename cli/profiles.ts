@@ -61,8 +61,8 @@ interface T3Profile {
 
 export function homePath(home: string, value: string) {
   const configured = value.trim();
-  return configured === "~" ? home : configured.startsWith("~/")
-    ? resolve(home, configured.slice(2)) : resolve(home, configured);
+  return configured === "~" ? home : /^~[/\\]/.test(configured)
+    ? join(home, ...configured.slice(2).split(/[/\\]+/)) : resolve(home, configured);
 }
 
 function t3Settings(home: string, environment: NodeJS.ProcessEnv, explicit?: string) {
@@ -172,7 +172,6 @@ export async function discoverAgentProfiles(
   ).map(agent => ({
     ...agent,
     detection: "configuration" as const,
-    detectionPath: agent.globalPath,
   }));
 
   for (const specification of profileAgents) {

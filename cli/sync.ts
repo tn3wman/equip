@@ -445,8 +445,12 @@ async function install(
         ? await oldCanonicalSnapshot!
         : { files: [], hashes: { ".": "symlink" } }
       : await snapshot(obsoletePath);
+    // prepareCanonical has already checked this folder and updated it, so a new
+    // revision there is not a local edit.
     const oldCanonicalChanged = previous?.canonicalPath
-      ? differs((await oldCanonicalSnapshot!).hashes, previous.files)
+      ? differs((await oldCanonicalSnapshot!).hashes, previous.files) &&
+        (resolve(previous.canonicalPath) !== resolve(canonical.path) ||
+          differs((await oldCanonicalSnapshot!).hashes, desired))
       : false;
     const oldChanged = previous?.canonicalPath
       ? previous.copied
@@ -993,9 +997,16 @@ export async function synchronize(
         (s) => s.enabled && enabledFor(s, target),
       )) {
         const destination = join(target.path, skill.name);
-        if (Object.values(ledger.installs).some(entry => entry.skillId === skill.id &&
-          entry.path === destination && excludedDestination(desired, entry))) continue;
         const key = keyFor(skill, target);
+        const retained = Object.values(ledger.installs).find(entry => entry.skillId === skill.id &&
+          entry.path === destination && excludedDestination(desired, entry));
+        if (retained) {
+          receipts.push({ skillId: skill.id, agent: target.id, profile: target.profile,
+            project: target.project, revision: ledger.installs[key]?.revision ?? "", status: "failed",
+            message: `Not updated: this folder is shared with ${retained.agent}, which is excluded from sync on this computer. Include ${retained.agent}, or exclude ${target.id} too.`,
+            path: destination, timestamp: new Date().toISOString() });
+          continue;
+        }
         if (halted) {
           receipts.push({ skillId: skill.id, agent: target.id, profile: target.profile,
             project: target.project, revision: ledger.installs[key]?.revision ?? "", status: "failed",

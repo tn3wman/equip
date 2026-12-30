@@ -63,7 +63,8 @@ export async function startCompatibilityUpdates(dataDir: string) {
       const latest = (await response.json()) as { version: string };
       if (!/^\d+\.\d+\.\d+$/.test(latest.version))
         throw new Error("The skills registry returned an invalid version.");
-      if (latest.version === current.version) return;
+      // The registry's latest tag can move back; computers refuse an older runtime.
+      if (compareReleaseVersions(latest.version, current.version) <= 0) return;
       stage = join(root, `.stage-${randomUUID()}`);
       await mkdir(stage);
       const npmCli =

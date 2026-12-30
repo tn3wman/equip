@@ -232,13 +232,13 @@ test("skill inspection requires a real account and rejects server-local sources 
   assert.equal(demoInspect.response.status, 403);
   const cookie = await register("inspector@example.com");
   const callsBeforeLocal = resolverCalls;
-  const local = await post(
-    "/api/skills/inspect",
-    { source: "/tmp/server-secret-skill" },
-    cookie,
-  );
-  assert.equal(local.response.status, 400);
-  assert.match(local.body.error, /Server-local sources are not allowed/);
+  // github: can wrap a file URL, and git reads a bare name as a folder beside the server.
+  for (const source of ["/tmp/server-secret-skill", "file:///tmp/skill", "github:file:///tmp/skill",
+    "github:github:FILE://localhost/tmp/skill", "server-folder"]) {
+    const local = await post("/api/skills/inspect", { source }, cookie);
+    assert.equal(local.response.status, 400, source);
+    assert.match(local.body.error, /Server-local sources are not allowed/, source);
+  }
   assert.equal(resolverCalls, callsBeforeLocal);
   const remote = await post(
     "/api/skills/inspect",

@@ -337,6 +337,7 @@ test("service definitions preserve upstream agent path configuration without cre
     CLAUDE_CONFIG_DIR: "/Users/test/.claude-work",
     XDG_CONFIG_HOME: "/Users/test/.config-work",
     QWEN_HOME: "/Users/test/.qwen-work",
+    HERMES_HOME: "/Users/test/$GITHUB_TOKEN",
     GITHUB_TOKEN: "secret-not-for-service",
   };
   const options = {
@@ -358,7 +359,7 @@ test("service definitions preserve upstream agent path configuration without cre
     assert.match(definition.content, /QWEN_HOME/);
     assert.doesNotMatch(
       definition.content,
-      /GITHUB_TOKEN|secret-not-for-service/,
+      /GITHUB_TOKEN=|<key>GITHUB_TOKEN|secret-not-for-service/,
     );
   }
 });

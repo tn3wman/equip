@@ -429,6 +429,10 @@ test('agents that read the shared skills folder keep instructions in their own c
  });
  const custom=await found({XDG_CONFIG_HOME:join(root,'xdg'),QWEN_HOME:'~/qwen',VIBE_HOME:join(root,'vibe')});
  assert.equal(custom.opencode,'xdg/opencode/AGENTS.md');assert.equal(custom['qwen-code'],'qwen/QWEN.md');assert.equal(custom['mistral-vibe'],'vibe/AGENTS.md');
+ assert.equal((await found({QWEN_HOME:'~\\tools\\qwen'}))['qwen-code'],'tools/qwen/QWEN.md');
+ const selected=async(environment:Record<string,string>)=>(await discoverInstructionLocations([{id:'codex',path:shared}],{home:root,environment,autoDetect:false}))
+  .map(location=>relative(root,location.path).split(sep).join('/'));
+ assert.deepEqual(await selected({}),['.codex/AGENTS.md']);assert.deepEqual(await selected({CODEX_HOME:join(root,'work')}),['work/AGENTS.md']);
 });
 
 test('native instruction limits report an unavailable destination without a failed receipt', () => {

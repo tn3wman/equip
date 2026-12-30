@@ -169,7 +169,9 @@ export async function discoverInstructionLocations(targets: AgentTarget[], optio
       if (options.autoDetect === false) {
         const filename = target.id === 'claude-code' ? 'CLAUDE.md' : 'AGENTS.md';
         const candidates = roots.filter(r => r.id === target.id && r.profile === target.profile);
-        for (const root of candidates.length ? candidates : [{root:dirname(target.path),profile:target.profile}])
+        const fallback = target.id === 'codex' && resolve(target.path) === sharedSkills
+          ? configured('CODEX_HOME','.codex') : dirname(target.path);
+        for (const root of candidates.length ? candidates : [{root:fallback,profile:target.profile}])
           locations.push({agent:target.id, profile:root.profile, filename, path:join(root.root,filename)});
       }
       continue;

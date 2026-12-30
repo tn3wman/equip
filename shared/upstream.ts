@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
@@ -274,9 +274,17 @@ interface UpstreamBinding {
   /** Environment variables this runtime consulted to locate and detect agents. */
   environmentNames: string[];
 }
+type Upstream = Awaited<ReturnType<typeof selectedPackage>>;
+interface Inspection {
+  binding: Promise<UpstreamBinding>;
+  started: number;
+  running: boolean;
+}
 
 // The skills library reads the home folder and environment of the process it runs
-// in, so each home is inspected in its own process with exactly that environment.
+// in, so each home is inspected in its own process. The variables it consults are
+// learned with none set, and only those are passed on: a setting that refers to
+// another variable can neither reveal that variable nor carry it into a service.
 const inspection = `const skills = await import(process.argv[1]);
 const read = new Set();
 process.env = new Proxy(process.env, {
@@ -294,21 +302,20 @@ process.stdout.write(JSON.stringify({
   environmentNames: [...read].sort(),
 }));`;
 
-function inspectionEnvironment(
-  home?: string,
-  environment?: UpstreamEnvironmentOverrides,
-): NodeJS.ProcessEnv {
-  if (!home && !environment) return process.env;
-  const selected = home ? resolve(home) : homedir();
-  const system = Object.fromEntries(
-    ["PATH", "SystemRoot", "SystemDrive", "TEMP", "TMP", "TMPDIR"].map((key) => [key, process.env[key]]),
+function pick(environment: UpstreamEnvironmentOverrides, names: string[]) {
+  return Object.fromEntries(
+    names.filter((name) => environment[name]).map((name) => [name, environment[name]]),
   );
-  return { ...system, ...environment, HOME: selected, USERPROFILE: selected };
 }
 
 // profiles.ts discovers these two by name. A release without them would look like
 // every Claude and Codex profile had been uninstalled, and remove its skills.
 const requiredAgents = ["claude-code", "codex"];
+
+function insideProject(path: unknown) {
+  return typeof path === "string" && !!path && !win32.isAbsolute(path) && !/^[A-Za-z]:/.test(path) &&
+    !path.split(/[/\\]/).includes("..");
+}
 
 function parseBinding(output: string, version: string): UpstreamBinding | undefined {
   const text = (value: unknown): value is string => typeof value === "string" && !!value;
@@ -317,8 +324,8 @@ function parseBinding(output: string, version: string): UpstreamBinding | undefi
   if (value?.version !== version || !Array.isArray(value.agents) ||
       !Array.isArray(value.detected) || !Array.isArray(value.environmentNames)) return undefined;
   const complete = value.agents.every((agent: any) =>
-    text(agent?.id) && text(agent.name) && text(agent.projectSkillsDir) &&
-    (agent.globalSkillsDir === null || text(agent.globalSkillsDir) && isAbsolute(agent.globalSkillsDir)));
+    text(agent?.id) && text(agent.name) && insideProject(agent.projectSkillsDir) &&
+    (agent.globalSkillsDir === null || text(agent.globalSkillsDir)));
   if (!complete) return undefined;
   const agents: UpstreamAgent[] = value.agents.map((agent: any) => ({
     id: agent.id,
@@ -338,22 +345,60 @@ function signatureChanged(version: string, part: string) {
   );
 }
 
-const bindings = new Map<string, Promise<UpstreamBinding>>();
-const inspecting = new Set<string>();
+const inspections = new Map<string, Inspection>();
+const probes = new Map<string, Promise<string[]>>();
+let clock = 0;
 
 /** Agent definitions for one home. Definitions are reused; `fresh` detects installed agents again. */
 async function upstreamBinding(
-  home?: string,
-  environment?: UpstreamEnvironmentOverrides,
-  { fresh = false, skillsRoot }: { fresh?: boolean; skillsRoot?: string } = {},
+  requestedHome?: string,
+  requestedEnvironment?: UpstreamEnvironmentOverrides,
+  { fresh = false }: { fresh?: boolean } = {},
 ) {
-  const upstream = await selectedPackage(skillsRoot);
-  const env = inspectionEnvironment(home, environment);
+  const home = requestedHome ?? homedir();
+  // Another home never inherits this session's folder settings.
+  const environment = requestedEnvironment ?? (requestedHome ? {} : process.env);
+  const asked = ++clock;
+  const upstream = await selectedPackage();
+  const names = await environmentNames(upstream, home);
+  return inspect(upstream, home, pick(environment, names), fresh ? asked : 0);
+}
+
+function environmentNames(upstream: Upstream, home: string) {
+  const key = `${upstream.packagePath}\0${upstream.version}`;
+  let probe = probes.get(key);
+  if (!probe) {
+    probe = inspect(upstream, home, {}, 0).then((binding) => {
+      // Without overrides, every global folder comes from the runtime itself.
+      if (binding.agents.some((agent) => agent.globalPath && !isAbsolute(agent.globalPath)))
+        throw signatureChanged(upstream.version, "agent definitions");
+      return binding.environmentNames;
+    });
+    probes.set(key, probe);
+    probe.catch(() => probes.delete(key));
+  }
+  return probe;
+}
+
+/** Reuses an inspection that is still running or began after `since`. */
+function inspect(
+  upstream: Upstream,
+  home: string,
+  overrides: UpstreamEnvironmentOverrides,
+  since: number,
+) {
+  const selected = resolve(home);
+  const env = {
+    ...pick(process.env, ["PATH", "SystemRoot", "SystemDrive", "TEMP", "TMP", "TMPDIR"]),
+    ...overrides,
+    HOME: selected,
+    USERPROFILE: selected,
+  };
   const key = createHash("sha256")
     .update(JSON.stringify([upstream.packagePath, upstream.version, Object.entries(env).sort()]))
     .digest("hex");
-  const existing = bindings.get(key);
-  if (existing && (!fresh || inspecting.has(key))) return existing;
+  const existing = inspections.get(key);
+  if (existing && (existing.running || existing.started > since)) return existing.binding;
   const binding = (async () => {
     const library = join(upstream.pkgRoot, "dist/index.mjs");
     if (!(await stat(library).catch(() => null)))
@@ -367,17 +412,14 @@ async function upstreamBinding(
     if (!parsed) throw signatureChanged(upstream.version, "agent definitions");
     return parsed;
   })();
-  bindings.set(key, binding);
-  inspecting.add(key);
-  try {
-    return await binding;
-  } catch (error) {
+  const record: Inspection = { binding, started: ++clock, running: true };
+  inspections.set(key, record);
+  binding.then(
+    () => { record.running = false; },
     // Retry on the next call; a failed inspection may be temporary.
-    bindings.delete(key);
-    throw error;
-  } finally {
-    inspecting.delete(key);
-  }
+    () => { inspections.delete(key); },
+  );
+  return binding;
 }
 
 /** The selected runtime's version, readable even when Equip cannot bind that runtime. */
@@ -402,12 +444,8 @@ export async function getDetectedAgents(
 }
 
 /** Variables a background service must keep so it finds the same agent folders as this session. */
-export async function getAgentPathEnvironmentNames(
-  skillsRoot: string,
-  home?: string,
-  environment?: UpstreamEnvironmentOverrides,
-) {
-  return (await upstreamBinding(home, environment, { skillsRoot })).environmentNames;
+export async function getAgentPathEnvironmentNames(skillsRoot: string, home: string = homedir()) {
+  return environmentNames(await selectedPackage(skillsRoot), home);
 }
 
 /**

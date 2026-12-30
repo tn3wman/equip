@@ -1222,7 +1222,9 @@ export async function createApp(
   });
   const resolveSource = async (source: string, name?: string) => {
     const parsed = await (await upstream()).parseUpstreamSource(source);
-    if (parsed?.type === "local" || /^file:/i.test(source))
+    // Only a network address may reach git: prefixes such as github: can wrap a file URL,
+    // and git reads a bare name as a folder on this server.
+    if (parsed?.type === "local" || !/^(?:(?:https?|ssh|git):\/\/|[^\s/:@]+@[^\s/:]+:)/i.test(parsed?.url ?? ""))
       throw httpError(
         400,
         "Server-local sources are not allowed. Connect a device that can access this source and install or import it there.",

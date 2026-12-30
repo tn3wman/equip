@@ -18,9 +18,12 @@ test("agent folders follow the requested environment, not this process", async (
   const vibe = join(home, "custom-vibe");
   const claude = join(home, "custom-claude");
   await mkdir(vibe);
-  const environment = { VIBE_HOME: vibe, CLAUDE_CONFIG_DIR: claude };
+  const environment = { VIBE_HOME: vibe, CLAUDE_CONFIG_DIR: claude,
+    HERMES_HOME: "/data/$GITHUB_TOKEN", GITHUB_TOKEN: "test-only" };
   const scoped = await getCompatibility(home, environment);
   assert.equal(scoped.agents.find((agent) => agent.id === "claude-code")?.globalPath, join(claude, "skills"));
+  // Hermes expands variables in its setting; the credential never reaches the library.
+  assert.ok(!JSON.stringify(scoped).includes("test-only"));
   assert.ok((await getDetectedAgents(home, environment)).some((agent) => agent.id === "mistral-vibe"));
   assert.ok(!(await getDetectedAgents(home, {})).some((agent) => agent.id === "mistral-vibe"));
   // Detection must notice an agent installed after the first look.
@@ -57,6 +60,8 @@ test("a runtime that cannot be bound completely is refused", async (t) => {
     ["codex-without-folder", [agent("claude-code"), agent("codex", { globalSkillsDir: null })]],
     ["renamed-field", [...complete, { id: "other", name: "Other", skillsDir: ".agents/skills", globalSkillsDir: null }]],
     ["relative-folder", [...complete, agent("other", { globalSkillsDir: ".other/skills" })]],
+    ["parent-project-folder", [...complete, agent("other", { projectSkillsDir: "../skills" })]],
+    ["windows-project-folder", [...complete, agent("other", { projectSkillsDir: "C:\\skills" })]],
     ["other-version", complete, { version: "98.0.0" }],
     ["unknown-detection", complete, { detected: ["unknown"] }],
   ];

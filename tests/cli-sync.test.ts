@@ -1506,6 +1506,31 @@ test("an excluded destination stops following the canonical folder when another 
   assert.equal(await readFile(join(targets[2].path, "demo/SKILL.md"), "utf8"), "two");
 });
 
+test("an agent whose folder moves receives a new revision published before its next sync", async t => {
+  const root = await mkdtemp(join(tmpdir(), "equip-moved-update-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), shared = join(root, "agents");
+  const before = [{ id: "codex", path: join(root, "codex") }, { id: "opencode", path: join(root, "opencode") }];
+  await synchronize(desired([skill("one")]), before, home);
+  const receipts = await synchronize({ ...desired([skill("two", "r2")]), generation: 2 },
+    before.map(target => ({ ...target, path: shared })), home);
+  assert.deepEqual(receipts.map(receipt => receipt.status), ["synchronized", "synchronized"], JSON.stringify(receipts));
+  assert.equal(await readFile(join(shared, "demo/SKILL.md"), "utf8"), "two");
+  for (const target of before) assert.equal(await lstat(join(target.path, "demo")).catch(() => null), null);
+});
+
+test("an agent that moves into an excluded agent's folder reports why it is not updated", async t => {
+  const root = await mkdtemp(join(tmpdir(), "equip-moved-excluded-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), shared = join(root, "agents");
+  await synchronize(desired([skill("one")]), [{ id: "codex", path: shared }, { id: "opencode", path: join(root, "opencode") }], home);
+  const receipts = await synchronize({ ...desired([skill("two", "r2")]), generation: 2, excludedAgents: [{ agent: "codex" }] },
+    [{ id: "codex", path: shared }, { id: "opencode", path: shared }], home);
+  assert.deepEqual(receipts.map(({ agent, status }) => ({ agent, status })), [{ agent: "opencode", status: "failed" }]);
+  assert.match(receipts[0].message ?? "", /shared with codex, which is excluded/);
+  assert.equal(await readFile(join(shared, "demo/SKILL.md"), "utf8"), "one", "the excluded agent keeps its copy");
+});
+
 test("shared agent directories remain managed, survive one exclusion, and remove their store after all exclusions", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "equip-shared-ownership-"));
   t.after(() => rm(root, { recursive: true, force: true }));

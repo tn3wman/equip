@@ -140,7 +140,7 @@ test("profile discovery preserves non-profile upstream path overrides", async ()
     join(home, ".agents/skills"),
   );
   assert.equal(profiles.find((profile) => profile.id === "opencode")?.detection, "configuration");
-  assert.equal(profiles.find((profile) => profile.id === "opencode")?.detectionPath, join(home, ".agents/skills"));
+  assert.equal(profiles.find((profile) => profile.id === "opencode")?.detectionPath, undefined);
 });
 
 test("enabled T3 provider homes outside conventional prefixes are discovered", async () => {

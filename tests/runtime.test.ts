@@ -4,6 +4,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
   rm,
   symlink,
   writeFile,
@@ -72,6 +73,24 @@ test("promotion validates actual source installation and exposes identical upstr
     if (previous === undefined) delete process.env.EQUIP_SKILLS_ROOT;
     else process.env.EQUIP_SKILLS_ROOT = previous;
   }
+});
+
+test("a registry tag moved back to an older release does not downgrade the runtime", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "equip-runtime-test-"));
+  const previous = process.env.EQUIP_SKILLS_ROOT;
+  const errors: unknown[] = [];
+  let answered = false;
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.mock.method(globalThis, "fetch", async () => { answered = true; return Response.json({ version: "1.8.1" }); });
+  t.mock.method(console, "error", (...message: unknown[]) => errors.push(message));
+  t.mock.method(console, "log", (...message: unknown[]) => errors.push(message));
+  const stop = await startCompatibilityUpdates(root);
+  t.after(stop);
+  while (!answered) await new Promise((done) => setTimeout(done, 10));
+  await new Promise((done) => setTimeout(done, 100));
+  assert.deepEqual(await readdir(join(root, "upstream")), [], "nothing was staged");
+  assert.deepEqual(errors, []);
+  assert.equal(process.env.EQUIP_SKILLS_ROOT, previous);
 });
 
 test("a persisted runtime is used only when it is newer than the bundled one", async (t) => {
