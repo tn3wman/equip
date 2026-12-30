@@ -40,17 +40,18 @@ export async function historyCommand(input: string[], call: Call) {
 
 const busy = "Equip synchronization is already running.";
 
-/** Publishes any pending edit, then describes it. Equip checks that this computer published the current revision. */
-export async function noteCommand(args: string[], call: Call, sync: () => Promise<unknown>) {
+/** Publishes any pending edit, then describes it. Equip checks that the edit was published, and by this computer. */
+export async function noteCommand(args: string[], call: Call, sync: () => Promise<string[]>) {
   const [name, note] = args;
   if (args.length !== 2 || !note?.trim()) throw new Error('Use equip note <name> "why the change was made".');
+  let unpublished: string[];
   for (let attempt = 0; ; attempt++) {
-    try { await sync(); break; }
+    try { unpublished = await sync(); break; }
     catch (error) {
       if (!(error instanceof Error) || error.message !== busy || attempt >= 60) throw error;
       await sleep(1_000);
     }
   }
-  const recorded = await call<{ name: string; revision: string }>(`${route(name)}/note`, { method: "POST", body: JSON.stringify({ note }) });
+  const recorded = await call<{ name: string; revision: string }>(`${route(name)}/note`, { method: "POST", body: JSON.stringify({ note, unpublished }) });
   return `Recorded the reason for ${recorded.name} ${recorded.revision}.`;
 }

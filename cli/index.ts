@@ -340,6 +340,8 @@ async function maybeUpdate(s: State) {
   });
   return changed;
 }
+/** Names of skills and IDs of instructions whose edits the latest synchronization could not publish. */
+let unpublished: string[] = [];
 async function runSync(s: State) {
   await mkdir(equipHome,{recursive:true});
   const release = acquireLock(join(equipHome,'worker-sync.lock.sqlite'),'Equip synchronization is already running.');
@@ -411,6 +413,7 @@ async function applyState(s: State) {
     method:"POST", body:JSON.stringify(payload),
   },s.token,base),s.deviceId);
   if (localInstructions.changed) desiredBeforeLocal = await getDesired(equipHome,base,s.token);
+  unpublished = [...local.unpublished, ...localInstructions.unpublished];
   await request(
     "/api/device/heartbeat",
     {
@@ -748,7 +751,7 @@ async function main() {
     if (!s.token) throw new Error("Connect this computer first: equip connect");
     const call = <T>(path: string, init?: RequestInit) => request<T>(path, init, s.token, s.server || server);
     if (command === "history") console.log(await historyCommand(args, call));
-    else console.log(await noteCommand(args, call, () => runSync(s)));
+    else console.log(await noteCommand(args, call, async () => { await runSync(s); return unpublished; }));
     return;
   }
   if (command === "connect") {

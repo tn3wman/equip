@@ -128,6 +128,8 @@ test("a computer records why it changed a skill or instructions, and every compu
     assert.equal(invalid.code, 1, invalid.output);
     assert.match(invalid.output, /could not publish.*valid name and description/s);
     assert.match((await cli(writer.home, ["history", "fresh"])).output, /First publication/);
+    await writeFile(skillPath, source.replace("Original", "Valid"));
+    assert.equal((await cli(writer.home, ["note", "noted", "Another item's edit still gets its reason"])).code, 0);
     await writeFile(freshPath, freshSource);
     if (process.platform !== "win32") {
       await chmod(rules, 0o755);

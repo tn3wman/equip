@@ -291,8 +291,10 @@ async function replaceFile(home: string, ledger: Ledger, key: string, destinatio
 export async function syncLocalInstructions(home: string, locations: InstructionLocation[], desired: DesiredState,
   publish: (payload:{instructionId:string; baseRevision:string; files:SkillFile[]}) => Promise<unknown>, deviceId?:string) {
   const errors: string[] = [];
+  /** IDs of documents whose local edits did not reach Equip. */
+  const unpublished: string[] = [];
   let changed = false;
-  if (!desired.localSync || desired.disconnect || await lstat(join(home,'instructions-transaction.json')).catch(() => null)) return {changed,errors};
+  if (!desired.localSync || desired.disconnect || await lstat(join(home,'instructions-transaction.json')).catch(() => null)) return {changed,errors,unpublished};
   const ledger = await json<Ledger>(ledgerPath(home),{installs:{},canonicals:{}});
   for (const doc of desired.instructions ?? []) {
     const candidates: SkillFile[][] = [];
@@ -307,15 +309,15 @@ export async function syncLocalInstructions(home: string, locations: Instruction
         if (!entry || entry.revision !== doc.revision || !samePointer) unknown = true;
         else if (entry.portableHash ? current.portableHash !== entry.portableHash : current.hash !== entry.hash)
           candidates.push(current.files);
-      } catch (error) {errors.push((error as Error).message);unknown = true;}
+      } catch (error) {errors.push((error as Error).message);unpublished.push(doc.id);unknown = true;}
     }
     if (!candidates.length) continue;
     const hashes = new Set(candidates.map(portableFilesRevision));
-    if (unknown || hashes.size > 1) {errors.push(`${doc.title}: different local versions need review.`);continue;}
+    if (unknown || hashes.size > 1) {errors.push(`${doc.title}: different local versions need review.`);unpublished.push(doc.id);continue;}
     try {await publish({instructionId:doc.id,baseRevision:doc.revision,files:candidates[0]});changed = true;}
-    catch (error) {errors.push(`${doc.title}: ${(error as Error).message}`);}
+    catch (error) {errors.push(`${doc.title}: ${(error as Error).message}`);unpublished.push(doc.id);}
   }
-  return {changed,errors};
+  return {changed,errors,unpublished};
 }
 
 export async function synchronizeInstructions(desired: DesiredState, locations: InstructionLocation[], home: string, deviceId?: string, archive?:RecoveryArchive): Promise<Receipt[]> {

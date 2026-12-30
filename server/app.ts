@@ -2055,8 +2055,10 @@ export async function createApp(
       try {
         const device = req.workspace!.devices.find(entry => entry.id === req.deviceId)!;
         if (!device.localSync?.enabled) throw httpError(403, "Local publishing is disabled for this computer, so it can't describe changes.");
-        const { item, name } = historyItem(req.workspace!, String(req.params.name));
-        if (device.localSync.error) throw httpError(409, `This computer has local edits it could not publish, so no reason was recorded. ${device.localSync.error}`);
+        const { item, name, kind } = historyItem(req.workspace!, String(req.params.name));
+        const unpublished: unknown[] = Array.isArray(req.body?.unpublished) ? req.body.unpublished : [];
+        if (unpublished.includes(kind === "skill" ? name : item.id))
+          throw httpError(409, `This computer could not publish its edit to ${name}, so no reason was recorded. ${device.localSync.error ?? "Check equip status."}`);
         const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
         if (!note || note.length > noteLimit) throw httpError(400, `A note needs 1 to ${noteLimit} characters.`);
         const waiting = device.receipts.find(receipt => receipt.skillId === item.id && receipt.status !== "synchronized");

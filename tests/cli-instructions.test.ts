@@ -110,7 +110,7 @@ test('local publishing accepts managed profile links rewired through another man
  const {root,state,a}=await fixture(t);const b={...a,profile:'other',path:join(root,'other/AGENTS.md')};await mkdir(join(root,'other'));const policy=doc();await synchronizeInstructions(desired(policy),[a,b],state);
  await rm(b.path);await symlink(a.path,b.path);await writeFile(a.path,'Local\n');let calls=0;
  const result=await syncLocalInstructions(state,[a,b],{...desired(policy),localSync:true},async payload=>{calls++;assert.equal(payload.baseRevision,policy.revision);assert.equal(payload.files[0].content,'Local\n');});
- assert.equal(calls,1);assert.deepEqual(result,{changed:true,errors:[]});
+ assert.equal(calls,1);assert.deepEqual(result,{changed:true,errors:[],unpublished:[]});
  const published=doc('Local\n');const receipts=await synchronizeInstructions(desired(published),[a,b],state);
  assert.ok(receipts.every(receipt=>receipt.status==='synchronized'&&receipt.revision===published.revision));assert.equal(await readlink(b.path),a.path);
 });
@@ -190,7 +190,7 @@ test('a survivor materialized during removal publishes its local edit',async t=>
  assert.equal(await lstat(a.path).catch(()=>null),null);assert.ok(!(await lstat(b.path)).isSymbolicLink());assert.equal(await readFile(b.path,'utf8'),'Local\n');
  let calls=0;
  const result=await syncLocalInstructions(state,[a,b],{...desired(policy),localSync:true},async payload=>{calls++;assert.equal(payload.baseRevision,policy.revision);assert.equal(payload.files[0].content,'Local\n');},'device');
- assert.deepEqual(result,{changed:true,errors:[]});assert.equal(calls,1);
+ assert.deepEqual(result,{changed:true,errors:[],unpublished:[]});assert.equal(calls,1);
 });
 
 test('a materialized survivor publishes through every directory alias of its file',async t=>{
@@ -203,7 +203,7 @@ test('a materialized survivor publishes through every directory alias of its fil
  assert.equal(await lstat(a.path).catch(()=>null),null);assert.equal(await readFile(c.path,'utf8'),'Local\n');
  let calls=0;
  const result=await syncLocalInstructions(state,[a,b,c],{...desired(policy),localSync:true},async payload=>{calls++;assert.equal(payload.files[0].content,'Local\n');},'device');
- assert.deepEqual(result,{changed:true,errors:[]});assert.equal(calls,1);
+ assert.deepEqual(result,{changed:true,errors:[],unpublished:[]});assert.equal(calls,1);
 });
 
 test('removal keeps a survivor\'s content when the instruction store has a local edit',async t=>{
@@ -356,14 +356,14 @@ test('local publishing accepts matching edits from managed copies with different
  const result=await syncLocalInstructions(state,[a,b],{...desired(policy),localSync:true},async payload=>{
    calls++;assert.equal(payload.files[0].content,'Shared edit\n');
  });
- assert.equal(calls,1);assert.deepEqual(result,{changed:true,errors:[]});
+ assert.equal(calls,1);assert.deepEqual(result,{changed:true,errors:[],unpublished:[]});
 });
 
 test('read and write permission changes do not conflict or publish, while executable changes do',async t=>{
  const {state,a}=await fixture(t);const policy=doc();await synchronizeInstructions(desired(policy),[a],state);
  await chmod(a.path,0o600);let calls=0;
  let result=await syncLocalInstructions(state,[a],{...desired(policy),localSync:true},async()=>{calls++;});
- assert.equal(calls,0);assert.deepEqual(result,{changed:false,errors:[]});
+ assert.equal(calls,0);assert.deepEqual(result,{changed:false,errors:[],unpublished:[]});
  let receipts=await synchronizeInstructions(desired(policy),[a],state);assert.equal(receipts[0].status,'synchronized');
  await chmod(a.path,0o700);
  result=await syncLocalInstructions(state,[a],{...desired(policy),localSync:true},async()=>{calls++;});

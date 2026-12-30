@@ -27,7 +27,7 @@ type Seen = Record<string, { name: string; hash: string; portableHash?: string; 
 
 /** Only scans explicit skill roots after the owner enables local publishing. */
 export async function syncLocalSkills(home: string, targets: AgentTarget[], desired: DesiredState, publish: PublishLocal) {
-  if (!desired.localSync || desired.disconnect) return { changed: false, errors: [] as string[] };
+  if (!desired.localSync || desired.disconnect) return { changed: false, errors: [] as string[], unpublished: [] as string[] };
   const seenPath = join(home, "local-skills.json");
   const seen: Seen = JSON.parse(await readFile(seenPath, "utf8").catch(error => { if (error.code === "ENOENT") return "{}"; throw error; }));
   const ledger = JSON.parse(await readFile(join(home, "ledger.json"), "utf8").catch(error => { if (error.code === "ENOENT") return '{"installs":{}}'; throw error; }));
@@ -35,6 +35,9 @@ export async function syncLocalSkills(home: string, targets: AgentTarget[], desi
   const retiredNames = new Set((desired.retiredSkills ?? []).map(skill => skill.name));
   const candidates = new Set<string>();
   const errors: string[] = [];
+  /** Folder and skill names whose local edits did not reach Equip. */
+  const unpublished: string[] = [];
+  const failed = (label: string, names: string[], message: string) => { errors.push(`${label}: ${message}`); unpublished.push(...names); };
   for (const root of new Set([join(home, "skills"), ...targets.map(t => t.path)])) {
     for (const entry of await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === "ENOENT") return []; throw error; })) {
       if (entry.name.startsWith(".") || entry.name.includes(".equip-")) continue;
@@ -60,12 +63,12 @@ export async function syncLocalSkills(home: string, targets: AgentTarget[], desi
         copies.add(portableFilesRevision(local.files));
         newCopies.set(local.name, copies);
       }
-    } catch (error) { errors.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+    } catch (error) { failed(path, [basename(path)], error instanceof Error ? error.message : String(error)); }
   }
   // Inspect every unknown copy before publishing any of them. Directory order
   // must not choose the winner when multiple profiles already disagree.
   const ambiguous = new Set([...newCopies].filter(([, copies]) => copies.size > 1).map(([name]) => name));
-  for (const name of ambiguous) errors.push(`${name}: different local copies need review.`);
+  for (const name of ambiguous) failed(name, [name], "different local copies need review.");
   for (const path of candidates) {
     try {
       const configured = known.get(basename(path));
@@ -96,18 +99,18 @@ export async function syncLocalSkills(home: string, targets: AgentTarget[], desi
       }
       if (prior?.hash === hash || prior?.portableHash === portableHash) continue;
       if (published.has(local.name)) {
-        if (published.get(local.name) !== portableHash) errors.push(`${local.name}: different local copies need review.`);
+        if (published.get(local.name) !== portableHash) failed(local.name, [local.name], "different local copies need review.");
         continue;
       }
       const result = await publish({ ...local, baseRevision: existing ? entries[0]?.revision || prior?.revision : prior?.revision });
       seen[path] = { name: local.name, hash, portableHash, revision: result.revision };
       published.set(local.name, portableHash);
       changed ||= result.changed;
-    } catch (error) { errors.push(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
+    } catch (error) { failed(path, [basename(path), inspected.get(path)?.name ?? ""], error instanceof Error ? error.message : String(error)); }
   }
   await mkdir(home, { recursive: true });
   const temporary = `${seenPath}.${randomUUID()}.tmp`;
   await writeFile(temporary, JSON.stringify(seen), { mode: 0o600 });
   await renameReplacing(temporary, seenPath);
-  return { changed, errors };
+  return { changed, errors, unpublished };
 }
