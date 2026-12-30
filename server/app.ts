@@ -1221,10 +1221,10 @@ export async function createApp(
     } catch (error) { next(error); }
   });
   const resolveSource = async (source: string, name?: string) => {
-    const parsed = await (await upstream()).parseUpstreamSource(source);
+    const { parseUpstreamSource, isNetworkSource } = await upstream();
     // Only a network address may reach git: prefixes such as github: can wrap a file URL,
     // and git reads a bare name as a folder on this server.
-    if (parsed?.type === "local" || !/^(?:(?:https?|ssh|git):\/\/|[^\s/:@]+@[^\s/:]+:)/i.test(parsed?.url ?? ""))
+    if (!isNetworkSource(await parseUpstreamSource(source)))
       throw httpError(
         400,
         "Server-local sources are not allowed. Connect a device that can access this source and install or import it there.",
@@ -1809,7 +1809,9 @@ export async function createApp(
     const device = req.workspace!.devices.find(item => item.id === req.params.id && !item.disconnectedAt);
     if (!device) throw httpError(404, "Computer not found.");
     const targets = validateInstructionTargets((req.body?.excludedAgents ?? []).map((item: any) => ({...item, deviceId:device.id, enabled:false})));
-    if (targets.some(target => !device.agents.some(agent => agent.id === target.agent && agent.profile === target.profile && agent.project === target.project))) throw httpError(400, "The excluded configuration was not detected on this computer.");
+    // An agent excluded earlier may no longer be reported: its folder can become shared, or its support end.
+    const known = [...device.agents.map(({id,profile,project}) => ({agent:id,profile,project})), ...(device.excludedAgents ?? [])];
+    if (targets.some(target => !known.some(item => item.agent === target.agent && item.profile === target.profile && item.project === target.project))) throw httpError(400, "The excluded configuration was not detected on this computer.");
     device.excludedAgents = targets.map(({agent,profile,project}) => ({agent,profile,project}));
     bump(req.workspace!);
     return device;

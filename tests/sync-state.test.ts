@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { conflictDevices, conflictInstallations, deployment, deviceStatus } from "../src/sync-state.ts";
+import { conflictDevices, conflictInstallations, deployment, deviceStatus, toggledExclusions } from "../src/sync-state.ts";
 import type { Device, Instructions, Skill } from "../shared/types.ts";
 const skill = {
   id: "skill",
@@ -85,6 +85,14 @@ test("an exception excludes only its selected profile and offline status stays v
     ),
     "conflicted",
   );
+});
+
+test("toggling a shared skill folder covers its agents and the profiles merged into them", () => {
+  const codex = { id: "codex", name: "Codex", path: "/agents", aliases: [{ profile: "default", path: "/agents" }, { profile: "work", path: "/agents" }] };
+  const shared = { ...device, agents: [codex, { id: "opencode", name: "OpenCode", path: "/agents" }, { id: "claude-code", name: "Claude Code", path: "/claude" }],
+    excludedAgents: [{ agent: "codex", profile: "work" }, { agent: "claude-code" }] };
+  assert.deepEqual(toggledExclusions(shared, codex, true), [{ agent: "claude-code" }]);
+  assert.deepEqual(toggledExclusions(shared, codex, false), [{ agent: "claude-code" }, { agent: "codex" }, { agent: "opencode" }]);
 });
 
 test("a computer exclusion removes only the exact agent configuration", () => {

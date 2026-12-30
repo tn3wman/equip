@@ -1125,6 +1125,20 @@ test("private sources resolve once on a connected device without exposing creden
   );
 });
 
+test("an excluded profile stays valid after its folder becomes shared with another profile", async () => {
+  const cookie = await register("shared-profile-exclusion@example.com");
+  const device = await connectDevice(cookie, "Shared profile computer");
+  const report = (agent: object) => call("/api/device/heartbeat",{method:"POST",headers:device.headers,body:JSON.stringify({agents:[{id:"codex",name:"Codex",...agent}]})});
+  const exclude = async (...profiles:string[]) => (await call(`/api/devices/${device.deviceId}/agents`,{method:"PATCH",
+    body:JSON.stringify({excludedAgents:profiles.map(profile => ({agent:"codex",profile}))})},cookie)).response.status;
+  await report({path:"/tmp/work",profile:"work"});
+  assert.equal(await exclude("work"),200);
+  await report({path:"/tmp/agents",aliases:[{profile:"default",path:"/tmp/agents"},{profile:"work",path:"/tmp/agents"}]});
+  assert.equal(await exclude("work"),200);
+  assert.equal(await exclude("work","unknown"),400);
+  assert.equal(await exclude(),200);
+});
+
 test("receipts require every enabled agent and native limits do not remove desired instructions", async () => {
   const cookie = await register("receipt-exclusions@example.com");
   const device = await connectDevice(cookie, "Excluded profile computer");

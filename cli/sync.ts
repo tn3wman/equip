@@ -202,6 +202,24 @@ async function pointsTo(path: string, expected: string) {
   return resolve(parent, link) === target;
 }
 
+/** One name per directory entry, however its folder is reached. */
+async function directoryEntry(path: string) {
+  return join(await realpath(dirname(path)).catch(() => resolve(dirname(path))), basename(path));
+}
+
+/** Whether an installation is still exactly what Equip put there. */
+async function untouched(entry: LedgerEntry, canonical: CanonicalState) {
+  if (entry.observed || !entry.canonicalPath) return false;
+  if (entry.copied) {
+    const info = await lstat(entry.path).catch(() => null);
+    return !!info?.isDirectory() && !differs((await snapshot(entry.path)).hashes, entry.files);
+  }
+  if (!await pointsTo(entry.path, entry.canonicalPath)) return false;
+  // prepareCanonical has already checked the current store.
+  return resolve(entry.canonicalPath) === resolve(canonical.path) ||
+    !differs((await snapshot(entry.canonicalPath)).hashes, entry.files);
+}
+
 async function createManagedLink(source: string, destination: string) {
   const target = process.platform === "win32"
     ? source
@@ -1032,6 +1050,12 @@ export async function synchronize(
           const shared = Object.values(next.installs).find(entry =>
             entry.skillId === skill.id && entry.path === destination && entry.canonicalPath && !entry.observed);
           const previous = ledger.installs[key];
+          // Agents whose separate folders became one shared folder: the first moves
+          // its installation there, and the others give up their own copy for it.
+          if (shared && previous && previous.path !== destination && shared.revision === skill.revision &&
+            !(await canonical).conflict && await untouched(previous, await canonical) &&
+            await directoryEntry(previous.path) !== await directoryEntry(destination))
+            await rm(previous.path, { recursive: true, force: true });
           // Agents can share one skill root. When a sibling already owns the
           // renamed folder and this agent's old folder is gone (the sibling
           // moved it), adopt the sibling's installation instead of reporting
@@ -1132,9 +1156,15 @@ export async function synchronize(
             message: haltedMessage(), path: old.path, timestamp: new Date().toISOString() });
           continue;
         }
-        // Several upstream agents can intentionally use the same directory.
-        // Release this destination rule without deleting another agent's link.
-        if (Object.entries(next.installs).some(([otherKey, entry]) => otherKey !== key && wanted.has(otherKey) && entry.path === old.path)) {
+        // Several upstream agents can intentionally use the same directory, or reach
+        // it through a link. Release this destination rule without deleting another
+        // agent's link.
+        const location = await directoryEntry(old.path);
+        let sharedInstallation = false;
+        for (const [otherKey, entry] of Object.entries(next.installs))
+          if (otherKey !== key && wanted.has(otherKey) && basename(entry.path) === basename(old.path) &&
+              await directoryEntry(entry.path) === location) { sharedInstallation = true; break; }
+        if (sharedInstallation) {
           delete next.installs[key];
           receipts.push({ skillId: old.skillId, agent: old.agent, profile: old.profile,
             project: old.project, revision: old.revision, status: "synchronized",
@@ -1182,10 +1212,14 @@ export async function synchronize(
           }
           current = await canonicalSnapshot;
         }
+        // Another agent's update may have moved the store past this entry's revision.
+        const store = await canonicals.get(old.skillId)?.catch(() => undefined);
+        const updated = !!store && !store.conflict && !!old.canonicalPath &&
+          resolve(old.canonicalPath) === resolve(store.path) && !differs(current.hashes, store.hashes);
         const changed = old.canonicalPath
           ? old.copied
             ? differs(current.hashes, old.files)
-            : !managedLink || differs(current.hashes, old.files)
+            : !managedLink || !updated && differs(current.hashes, old.files)
           : oldInfo.isSymbolicLink() || differs(current.hashes, old.files);
         const action =
           desired.resolutions[key] ??

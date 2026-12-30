@@ -448,10 +448,14 @@ export async function getAgentPathEnvironmentNames(skillsRoot: string, home: str
   return environmentNames(await selectedPackage(skillsRoot), home);
 }
 
+/** A repository or website address, as opposed to anything git could read from this computer. */
+export const isNetworkSource = (parsed?: { type?: string; url?: string }) =>
+  parsed?.type !== "local" && /^(?:(?:https?|ssh|git):\/\/|[^\s/:@]+@[^\s/:]+:)/i.test(parsed?.url ?? "");
+
 /**
  * Classifies a source the way the skills executable will. The library does not export
  * its parser, and the server relies on it to refuse local paths, so a release where it
- * is missing or no longer recognizes one is refused.
+ * is missing or no longer tells a local path from a repository is refused.
  */
 export async function parseUpstreamSource(source: string): Promise<{ type?: string; url?: string }> {
   const upstream = await selectedPackage();
@@ -459,7 +463,8 @@ export async function parseUpstreamSource(source: string): Promise<{ type?: stri
     pathToFileURL(join(upstream.pkgRoot, "dist/_chunks/parser.mjs")).href
   ).catch(() => ({}) as { parseSource?: unknown });
   if (typeof parseSource !== "function" ||
-      [".", "./skill", "../skill", resolve("skill")].some((path) => parseSource(path)?.type !== "local"))
+      [".", "./skill", "../skill", resolve("skill")].some((path) => parseSource(path)?.type !== "local") ||
+      !isNetworkSource(parseSource("owner/repository")))
     throw signatureChanged(upstream.version, "source parser");
   return parseSource(source);
 }

@@ -3,6 +3,15 @@ import { instructionDeployment } from "../shared/instructions";
 const agentExcluded = (device: Device, agent: Device["agents"][number]) =>
   (device.excludedAgents ?? []).some(item => item.agent === agent.id &&
     item.profile === agent.profile && item.project === agent.project);
+/** Includes or excludes a skill folder: every agent that uses it, and any profile now merged into one of them. */
+export function toggledExclusions(device: Device, agent: Device["agents"][number], included: boolean) {
+  const shared = device.agents.filter(candidate => candidate.path === agent.path);
+  const remaining = (device.excludedAgents ?? []).filter(item => !shared.some(candidate =>
+    item.agent === candidate.id && item.project === candidate.project &&
+    (item.profile === candidate.profile || candidate.aliases?.some(alias => alias.profile === item.profile))));
+  return included ? remaining : [...remaining, ...shared.map(candidate => ({ agent: candidate.id,
+    ...(candidate.profile ? { profile: candidate.profile } : {}), ...(candidate.project ? { project: candidate.project } : {}) }))];
+}
 export function deployment(
   skill: Skill,
   devices: Device[],

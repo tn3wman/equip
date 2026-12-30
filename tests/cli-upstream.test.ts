@@ -76,6 +76,9 @@ test("a runtime that cannot be bound completely is refused", async (t) => {
   await assert.rejects(parseUpstreamSource("owner/repo"), /bundle signature changed/);
   await use("permissive-parser", complete, { parser: 'export const parseSource=()=>({type:"github"});' });
   await assert.rejects(parseUpstreamSource("owner/repo"), /bundle signature changed/);
+  await use("renamed-parser-field", complete, { parser:
+    'export const parseSource=(source)=>/^(\\.|\\/|[A-Z]:)/i.test(source)?{type:"local",url:source}:{type:"github",repoUrl:"https://github.com/"+source};' });
+  await assert.rejects(parseUpstreamSource("owner/repo"), /bundle signature changed/);
 });
 
 test("server source subprocess cannot inherit application credentials or Node hooks", async () => {
