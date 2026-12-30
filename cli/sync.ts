@@ -236,10 +236,11 @@ async function pointsTo(path: string, expected: string) {
     await linkTarget(path) === await location(resolve(expected));
 }
 
-/** Like pointsTo, but also when the link names the folder by a path that has since become an alias. */
+/** Like pointsTo, but also when Equip's folder moved and the link names it by its old path. A link to another link is not Equip's. */
 async function leadsTo(path: string, expected: string) {
-  return !!(await present(path))?.isSymbolicLink() &&
-    await location(await linkTarget(path)) === await location(resolve(expected));
+  if (!(await present(path))?.isSymbolicLink()) return false;
+  const inFolder = async (item: string) => join(await location(dirname(item)), basename(item));
+  return await inFolder(await linkTarget(path)) === await inFolder(resolve(expected));
 }
 
 /** One name per directory entry, however its folder is reached. */
@@ -1055,34 +1056,32 @@ export async function synchronize(
     const unchecked: Unchecked[] = [];
     for (const [key, entry] of Object.entries(ledger.installs)) {
       if (!excludedDestination(desired, entry) || !entry.canonicalPath || entry.copied || entry.retainedFromCanonical) continue;
+      const transactionId = randomUUID();
+      const stage = `${entry.path}.equip-retained-${transactionId}`;
+      let retained: string;
       try {
         if (!await (entry.observed ? pointsTo : leadsTo)(entry.path, entry.canonicalPath)) continue;
         if (!await present(entry.canonicalPath)) throw new Error("its stored files are missing");
+        const current = await snapshot(entry.canonicalPath);
+        retained = join(home,"retained","skills",entry.skillId,portableFilesRevision(current.files));
+        // Another agent's retained copy can hold that agent's own edits.
+        if (await present(retained) && differs((await snapshot(retained)).hashes,current.hashes)) retained += `.${randomUUID()}`;
+        if (!await present(retained)) {
+          const retainedStage = `${retained}.equip-stage-${randomUUID()}`;
+          await mkdir(dirname(retained),{recursive:true});
+          try {
+            await cp(entry.canonicalPath,retainedStage,{recursive:true,preserveTimestamps:true});
+            if (differs((await snapshot(retainedStage)).hashes,current.hashes) ||
+                differs((await snapshot(entry.canonicalPath)).hashes,current.hashes))
+              throw new Error("Local files changed while excluding this destination; they were preserved");
+            await rename(retainedStage,retained);
+          } finally { await rm(retainedStage,{recursive:true,force:true}); }
+        }
+        await createManagedLink(retained,stage);
       } catch (error) {
-        if (!entry.observed) unchecked.push({ entry, error });
-        continue;
-      }
-      const current = await snapshot(entry.canonicalPath);
-      let retained = join(home,"retained","skills",entry.skillId,portableFilesRevision(current.files));
-      // Another agent's retained copy can hold that agent's own edits.
-      if (await present(retained) && differs((await snapshot(retained)).hashes,current.hashes)) retained += `.${randomUUID()}`;
-      if (!await present(retained)) {
-        const retainedStage = `${retained}.equip-stage-${randomUUID()}`;
-        await mkdir(dirname(retained),{recursive:true});
-        try {
-          await cp(entry.canonicalPath,retainedStage,{recursive:true,preserveTimestamps:true});
-          if (differs((await snapshot(retainedStage)).hashes,current.hashes) ||
-              differs((await snapshot(entry.canonicalPath)).hashes,current.hashes))
-            throw new Error("Local files changed while excluding this destination; they were preserved");
-          await rename(retainedStage,retained);
-        } finally { await rm(retainedStage,{recursive:true,force:true}); }
-      }
-      const transactionId = randomUUID();
-      const stage = `${entry.path}.equip-retained-${transactionId}`;
-      try { await createManagedLink(retained,stage); }
-      catch (error) {
+        // Only this skill waits; the others in the pass go on.
         await rm(stage,{recursive:true,force:true}).catch(() => {});
-        unchecked.push({ entry, error });
+        if (!entry.observed) unchecked.push({ entry, error });
         continue;
       }
       if (process.platform === "win32") {

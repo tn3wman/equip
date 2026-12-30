@@ -1736,7 +1736,8 @@ test("an excluded agent that cannot be checked is not updated, and other skills 
         : unreadableOnce(cause === "folder" ? agents[1].path : join(home, "skills/demo"), "realpath");
       try { assert.deepEqual(await pass(), ["failed", "synchronized"]); } finally { restore(); }
     }
-    assert.deepEqual(await read("demo"), ["one", "one"]);
+    // A store lookup fails for the included agent instead, after the excluded one is safe.
+    assert.deepEqual((await read("demo")).slice(cause === "store" ? 1 : 0), cause === "store" ? ["one"] : ["one", "one"]);
     assert.deepEqual(await pass(), ["synchronized", "synchronized"]);
     assert.deepEqual([await read("demo"), await read("other")], [["two", "one"], ["other", "other"]]);
   });
@@ -1871,6 +1872,41 @@ test("an excluded agent keeps its revision after Equip's folder is moved and lin
     assert.deepEqual(await pass([skill("two", "r2"), other], 4), ["synchronized", "synchronized"]);
     assert.deepEqual(await Promise.all(agents.map(agent => readFile(join(agent.path, "demo/SKILL.md"), "utf8"))), ["two", "one"]);
   });
+});
+
+test("excluding an agent leaves a link the user pointed at another agent's skill", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-own-link-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+  await synchronize(desired([skill("one")]), agents, home);
+  const link = join(agents[1].path, "demo"), target = join(agents[0].path, "demo");
+  await rm(link);
+  await symlink(target, link, "junction");
+  const before = await readlink(link);
+  await synchronize({ ...desired([skill("one")]), generation: 2, excludedAgents: [{ agent: "opencode" }] }, agents, home);
+  assert.equal(await readlink(link), before);
+});
+
+test("an excluded agent's copy that cannot be saved holds back only that skill", async t => {
+  for (const moved of [false, true]) for (const cause of ["a relative link inside", "an unreadable file", "a read-only retained folder"] as const)
+    await t.test(`${cause}, home ${moved ? "moved" : "in place"}`, { skip: process.platform === "win32" || cause !== "a relative link inside" && !permissionsApply }, async t => {
+      const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-unsaved-")));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const home = join(root, "state"), store = join(home, "skills/demo"), retained = join(home, "retained");
+      const agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+      const other = { ...skill("other"), id: "s2", name: "other" };
+      await synchronize(desired([skill("one")]), agents, home);
+      if (cause === "a relative link inside") await symlink("SKILL.md", join(store, "notes"));
+      if (cause === "an unreadable file") await chmod(join(store, "scripts/run.sh"), 0);
+      if (cause === "a read-only retained folder") { await mkdir(retained); await chmod(retained, 0o555); }
+      if (moved) { await rename(home, join(root, "moved")); await symlink(join(root, "moved"), home); }
+      try {
+        const receipts = await synchronize({ ...desired([skill("two", "r2"), other]), generation: 2, excludedAgents: [{ agent: "opencode" }] }, agents, home);
+        assert.notEqual(receipts[0].status, "synchronized");
+        assert.equal(receipts[1].status, "synchronized");
+        assert.equal(await readFile(join(agents[1].path, "demo/SKILL.md"), "utf8"), "one");
+      } finally { if (cause === "a read-only retained folder") await chmod(retained, 0o755); }
+    });
 });
 
 test("removing a skill also removes a store that only links back to the agent's folder", async t => {
