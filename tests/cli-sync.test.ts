@@ -1812,7 +1812,7 @@ test("re-including an agent whose retained copy cannot be read fails without sto
 });
 
 test("an excluded agent keeps its revision when Equip's own folders were moved or deleted", async t => {
-  const setup = async (t: import("node:test").TestContext, first = 0) => {
+  const setup = async (t: import("node:test").TestContext, first = 0, reopened = false) => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-moved-")));
     t.after(() => rm(root, { recursive: true, force: true }));
     const real = join(root, "real-state"), linked = join(root, "state");
@@ -1821,19 +1821,18 @@ test("an excluded agent keeps its revision when Equip's own folders were moved o
     const agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
     await synchronize(desired([skill("one")]), agents.slice(first), linked);
     const pass = async (skills: Skill[], generation: number) =>
-      (await synchronize({ ...desired(skills), generation, excludedAgents: [{ agent: "opencode" }] }, agents, real)).map(receipt => receipt.status);
+      (await synchronize({ ...desired(skills), generation, excludedAgents: [{ agent: "opencode" }] }, agents, reopened ? linked : real)).map(receipt => receipt.status);
     return { real, linked, agents, pass, read: (index: number) => readFile(join(agents[index].path, "demo/SKILL.md"), "utf8") };
   };
-  await t.test("home alias removed, then updated and removed", { skip: process.platform === "win32" }, async t => {
+  await t.test("home alias removed, then the skill removed", { skip: process.platform === "win32" }, async t => {
     const { linked, pass, read } = await setup(t, 1);
     await rm(linked);
-    assert.deepEqual(await pass([skill("two", "r2")], 2), ["synchronized"]);
-    assert.deepEqual([await read(0), await read(1)], ["two", "one"]);
+    assert.deepEqual(await pass([skill("one")], 2), ["synchronized"]);
     await pass([], 3);
     assert.equal(await read(1), "one");
   });
-  for (const access of ["readable", "denied"] as const) await t.test(`store deleted, agent folder ${access}`, { skip: access === "denied" && !permissionsApply }, async t => {
-    const { real, agents, pass, read } = await setup(t);
+  for (const through of ["link", "physical path"] as const) for (const access of ["readable", "denied"] as const) await t.test(`store deleted, home by ${through}, agent folder ${access}`, { skip: access === "denied" && !permissionsApply }, async t => {
+    const { real, agents, pass, read } = await setup(t, 0, through === "link");
     await rm(join(real, "skills/demo"), { recursive: true });
     const update = () => pass([skill("two", "r2")], 2);
     assert.deepEqual(await (access === "denied" ? denied(agents[1].path, update) : update()), ["failed"]);

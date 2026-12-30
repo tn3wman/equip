@@ -227,7 +227,7 @@ async function linkTarget(path: string) {
 async function pointsTo(path: string, expected: string) {
   const info = await present(path);
   return !!info?.isSymbolicLink() &&
-    await linkTarget(path) === await realpath(expected).catch(ifAbsent(resolve(expected)));
+    await linkTarget(path) === (await realpath(expected).catch(ifAbsent(undefined)) ?? await directoryEntry(expected));
 }
 
 /** One name per directory entry, however its folder is reached. */
@@ -1043,19 +1043,14 @@ export async function synchronize(
     const unchecked: Unchecked[] = [];
     for (const [key, entry] of Object.entries(ledger.installs)) {
       if (!excludedDestination(desired, entry) || !entry.canonicalPath || entry.copied || entry.retainedFromCanonical) continue;
-      // The home may have been reached by another path when this was recorded.
-      let source = entry.canonicalPath;
       try {
-        if (!await pointsTo(entry.path, source)) {
-          source = join(home,"skills",basename(source));
-          if (entry.observed || !await pointsTo(entry.path, source)) continue;
-        }
-        if (!await present(source)) throw new Error("its stored files are missing");
+        if (!await pointsTo(entry.path, entry.canonicalPath)) continue;
+        if (!await present(entry.canonicalPath)) throw new Error("its stored files are missing");
       } catch (error) {
         if (!entry.observed) unchecked.push({ entry, error });
         continue;
       }
-      const current = await snapshot(source);
+      const current = await snapshot(entry.canonicalPath);
       let retained = join(home,"retained","skills",entry.skillId,portableFilesRevision(current.files));
       // Another agent's retained copy can hold that agent's own edits.
       if (await present(retained) && differs((await snapshot(retained)).hashes,current.hashes)) retained += `.${randomUUID()}`;
@@ -1063,9 +1058,9 @@ export async function synchronize(
         const retainedStage = `${retained}.equip-stage-${randomUUID()}`;
         await mkdir(dirname(retained),{recursive:true});
         try {
-          await cp(source,retainedStage,{recursive:true,preserveTimestamps:true});
+          await cp(entry.canonicalPath,retainedStage,{recursive:true,preserveTimestamps:true});
           if (differs((await snapshot(retainedStage)).hashes,current.hashes) ||
-              differs((await snapshot(source)).hashes,current.hashes))
+              differs((await snapshot(entry.canonicalPath)).hashes,current.hashes))
             throw new Error("Local files changed while excluding this destination; they were preserved");
           await rename(retainedStage,retained);
         } finally { await rm(retainedStage,{recursive:true,force:true}); }
@@ -1085,7 +1080,7 @@ export async function synchronize(
       for (const [otherKey,other] of Object.entries(ledger.installs)) {
         if (otherKey !== key && (other.skillId !== entry.skillId || await directoryEntry(other.path) !== location || other.canonicalPath !== entry.canonicalPath ||
             other.copied || other.observed)) continue;
-        ledger.installs[otherKey] = {...other,canonicalPath:retained,retainedFromCanonical:source,transactionId,copied:undefined};
+        ledger.installs[otherKey] = {...other,canonicalPath:retained,retainedFromCanonical:entry.canonicalPath,transactionId,copied:undefined};
         next.installs[otherKey] = ledger.installs[otherKey];
       }
       await saveJsonAtomic(join(home,"ledger.json"),next);
