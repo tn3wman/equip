@@ -92,7 +92,7 @@ test("toggling a shared skill folder covers its agents and the profiles merged i
   const shared = { ...device, agents: [codex, { id: "opencode", name: "OpenCode", path: "/agents" }, { id: "claude-code", name: "Claude Code", path: "/claude" }],
     excludedAgents: [{ agent: "codex", profile: "work" }, { agent: "claude-code" }] };
   assert.deepEqual(toggledExclusions(shared, codex, true), [{ agent: "claude-code" }]);
-  assert.deepEqual(toggledExclusions(shared, codex, false), [{ agent: "claude-code" }, { agent: "codex" }, { agent: "opencode" }]);
+  assert.deepEqual(toggledExclusions(shared, codex, false), [{ agent: "codex", profile: "work" }, { agent: "claude-code" }, { agent: "codex" }, { agent: "opencode" }]);
 });
 
 test("a computer exclusion removes only the exact agent configuration", () => {

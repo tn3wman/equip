@@ -13,13 +13,18 @@ const xml = (value: string) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
-const systemd = (value: string) => `"${value.replace(/([\\"])/g, "\\$1")}"`;
+// systemd and batch files read a single % as the start of a substitution.
+const literalPercent = (value: string) => value.replace(/%/g, "%%");
+const systemd = (value: string) => `"${literalPercent(value).replace(/([\\"])/g, "\\$1")}"`;
 const windows = (value: string) => `"${value.replace(/"/g, '""')}"`;
 // PowerShell also treats typographic single quotes as quote characters.
 const powershell = (value: string) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 // Older Windows installs registered this script. Remove once no recorded
 // service path ends with it (every such install has upgraded or reconnected).
 const legacyWindowsScript = "equip-worker.cmd";
+/** Whether a service file, from this release or an earlier one, runs this Equip home. */
+export const belongsTo = (content: string, equipHome: string) =>
+  content.includes(equipHome) || content.includes(literalPercent(equipHome));
 /** Whether the worker starts at boot without a login, or only at logon. */
 export type ServiceMode = "startup" | "logon";
 export interface ServiceRecord {
@@ -102,9 +107,8 @@ export async function serviceDefinition(
   if (os === "linux") {
     const unit = `${label}.service`;
     const path = join(home, `.config/systemd/user/${unit}`);
-    // systemd reads % as a specifier.
     const setting = (key: string, value: string) =>
-      `Environment="${key}=${value.replace(/%/g, "%%").replace(/"/g, '\\"')}"`;
+      `Environment="${key}=${literalPercent(value).replace(/"/g, '\\"')}"`;
     const optional = optionalEnvironment
       .flatMap(([key, value]) => (key && value ? [setting(key, value)] : []))
       .join("\n");
@@ -127,14 +131,13 @@ export async function serviceDefinition(
     // New name: upgrades must never rewrite the legacy script, because a
     // running cmd.exe rereads its batch file by byte offset.
     const path = join(equipHome, "equip-service.cmd");
-    // cmd.exe would replace %NAME% with that variable's value.
     const setting = (key: string, value: string) =>
-      `set "${key}=${value.replace(/%/g, "%%")}"\r\n`;
+      `set "${key}=${literalPercent(value)}"\r\n`;
     const optional = optionalEnvironment
       .flatMap(([key, value]) => (key && value ? [setting(key, value)] : []))
       .join("");
     // Git credential helpers must fail fast when the worker has no interactive session.
-    const content = `@echo off\r\n${setting("EQUIP_HOME", equipHome)}${setting("EQUIP_SERVER", server)}${setting("EQUIP_SKILLS_ROOT", skillsRoot)}set "GCM_INTERACTIVE=never"\r\nset "GIT_TERMINAL_PROMPT=0"\r\n${optional}${windows(node)} ${windows(command)} worker\r\n`;
+    const content = `@echo off\r\n${setting("EQUIP_HOME", equipHome)}${setting("EQUIP_SERVER", server)}${setting("EQUIP_SKILLS_ROOT", skillsRoot)}set "GCM_INTERACTIVE=never"\r\nset "GIT_TERMINAL_PROMPT=0"\r\n${optional}${literalPercent(`${windows(node)} ${windows(command)}`)} worker\r\n`;
     // S4U with an AtStartup trigger runs the worker after a reboot with nobody logged on.
     const script = [
       "$ErrorActionPreference='Stop'",
@@ -277,7 +280,7 @@ async function publishService(definition: ServiceDefinition, equipHome: string) 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = await readFile(definition.path, "utf8");
-    if (!existing.includes(equipHome) || !existing.trimEnd().endsWith(" worker"))
+    if (!belongsTo(existing, equipHome) || !existing.trimEnd().endsWith(" worker"))
       throw new Error(`Refusing to use incomplete or unowned service ${definition.path}`);
   } finally {
     await rm(temporary, { force: true });
@@ -289,7 +292,7 @@ export async function writeService(
   equipHome: string,
 ) {
   const existing = await readFile(definition.path, "utf8").catch(() => "");
-  if (existing && !existing.includes(equipHome))
+  if (existing && !belongsTo(existing, equipHome))
     throw new Error(`Refusing to overwrite unowned service ${definition.path}`);
   await mkdir(dirname(definition.path), { recursive: true });
   await writeFile(definition.path, definition.content, { mode: 0o700 });

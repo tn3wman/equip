@@ -10,6 +10,7 @@ import {
   serviceRemoval,
   upgradeRecordedService,
   withServiceLock,
+  writeService,
 } from "../cli/service.ts";
 
 test("service definitions use absolute Node and CLI paths on every platform", async () => {
@@ -364,6 +365,19 @@ test("service definitions preserve upstream agent path configuration without cre
     // cmd.exe and systemd would otherwise substitute their own value.
     if (platform !== "darwin") assert.match(definition.content, /\/%%GITHUB_TOKEN%%"/);
   }
+});
+
+test("a service for a home with a percent sign is recognized as Equip's own", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "equip-percent-%h-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const equipHome = join(root, "state");
+  const definition = await serviceDefinition("/opt/equip/equip.cjs", equipHome, "https://equip.test",
+    { platform: "linux", home: root, nodePath: "/opt/node", environment: {}, pathEnvironmentNames: [] });
+  assert.ok(definition.content.includes(equipHome.replace("%h", "%%h")));
+  await writeService(definition, equipHome);
+  await writeService(definition, equipHome);
+  await writeFile(definition.path, definition.content.replaceAll("%%", "%"));
+  await writeService(definition, equipHome);
 });
 
 test("a service can be removed when its skills runtime cannot be inspected", async () => {

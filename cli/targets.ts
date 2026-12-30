@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import type { DesiredState, InstructionLocation } from "../shared/types.ts";
 import type { AgentTarget } from "./sync.ts";
 
 export interface CompatibleAgent {
@@ -65,4 +66,35 @@ export function selectAgentTargets(
       },
     ];
   });
+}
+
+export function includedTargets(targets: AgentTarget[], desired: DesiredState) {
+  return targets.filter(target => !(desired.excludedAgents ?? []).some(excluded =>
+    excluded.agent === target.id && excluded.profile === target.profile &&
+    excluded.project === target.project));
+}
+/** Excluding a skill folder also keeps the instructions of every profile merged into it as they are. */
+export function withMergedExclusions(desired: DesiredState, targets: AgentTarget[]): DesiredState {
+  const included = new Set(includedTargets(targets, desired));
+  return withRetainedInstructionDestinations(desired, targets.filter(target => !included.has(target)).flatMap(target =>
+    (target.aliases ?? []).map(alias => ({agent:target.id,profile:alias.profile,project:target.project}))));
+}
+export function locationsForTargets(locations: InstructionLocation[], targets: AgentTarget[], desired: DesiredState) {
+  return locations.filter(location => !(desired.excludedAgents ?? []).some(excluded => excluded.agent === location.agent &&
+    excluded.profile === location.profile && excluded.project === location.project) && targets.some(target =>
+    target.id === location.agent && target.project === location.project &&
+    (target.profile === location.profile || target.aliases?.some(alias => alias.profile === location.profile))));
+}
+export function withRetainedInstructionDestinations(
+  desired: DesiredState,
+  unavailable: Array<{agent:string;profile?:string;project?:string}>,
+): DesiredState {
+  if (!unavailable.length) return desired;
+  const excludedAgents = [...(desired.excludedAgents ?? [])];
+  for (const destination of unavailable) {
+    if (!excludedAgents.some(excluded => excluded.agent === destination.agent &&
+      excluded.profile === destination.profile && excluded.project === destination.project))
+      excludedAgents.push({agent:destination.agent,profile:destination.profile,project:destination.project});
+  }
+  return {...desired,excludedAgents};
 }
