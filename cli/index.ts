@@ -33,6 +33,7 @@ import { discoverInstructionLocations, supportedInstructionLocations, synchroniz
 import { acquireLock, renameReplacing } from "./atomic.ts";
 import { receiptFailureSummary } from "./receipt-summary.ts";
 import { historyCommand, noteCommand } from "./history.ts";
+import { claudePlugin, claudeRepository, publishClaudePlugin, requirePrivate, saveClaudePlugin } from "./claude.ts";
 
 const exec = promisify(execFile);
 const run = (file: string, commandArgs: string[]) => exec(file, commandArgs);
@@ -505,7 +506,8 @@ async function applyState(s: State) {
   const migration = await consolidate(equipHome,agentHome ?? homedir(),desired,archive);
   if (command === "tidy") console.log(JSON.stringify(migration,null,2));
   const failures = receiptFailureSummary(desired, receipts);
-  reportSync(receipts, failures);
+  const claudeFailure = await publishClaudePlugin(equipHome, desired);
+  reportSync(receipts, claudeFailure ? [...failures, claudeFailure] : failures);
   if (receipts.every((receipt) => receipt.status === "synchronized"))
     s.lastSync = new Date().toISOString();
   s.lastError = [
@@ -513,6 +515,7 @@ async function applyState(s: State) {
     ...localInstructions.errors,
     ...migration.errors,
     ...failures,
+    ...(claudeFailure ? [claudeFailure] : []),
   ].join("\n") || undefined;
   await saveWorkerFields(s, {
     lastSync: s.lastSync,
@@ -629,6 +632,9 @@ const usage = `Usage: equip <command> [options]
   history [name]             List published revisions with their reasons, newest first [--limit N]
           <name> --diff [REV]  Show what a revision changed (default: the current one) [--from REV]
   note <name> <reason>       Sync, then record why this computer's latest edit was made
+  claude publish <owner/repo>  Keep a private GitHub repository current as a plugin for the Claude apps
+  claude status              Show that repository and its last published commit
+  claude stop                Stop updating it; the repository and plugin stay as they are
   library import <path>      Copy a skill library folder into Equip [--name NAME]
   library unlink             Unlink a folder linked by an older release
   profile list|add|remove <name> [--agent ID]
@@ -725,6 +731,39 @@ async function main() {
       return;
     }
     throw new Error("Use equip local add /path/to/skill, equip local remove <skill-name>, or equip local status. Enable automatic local publishing in Computers.");
+  }
+  if (command === "claude") {
+    const current = await claudePlugin(equipHome);
+    const operation = args[0] ?? "status";
+    if (operation === "status") {
+      console.log(JSON.stringify(current ? {
+        repository: current.repository, commit: current.published?.commit, publishedAt: current.published?.at, error: current.error,
+      } : { repository: null }, null, 2));
+      return;
+    }
+    if (operation === "stop") {
+      await saveClaudePlugin(equipHome, undefined);
+      console.log(current ? `Stopped updating ${current.repository}. Its files and the plugin in your Claude account stay as they are.` : "This computer doesn't publish a Claude plugin.");
+      return;
+    }
+    if (operation !== "publish" || !args[1])
+      throw new Error("Use equip claude publish <owner/repo>, equip claude status, or equip claude stop.");
+    const s = await state();
+    if (!s.token) throw new Error("Connect this computer first: equip connect");
+    const repository = claudeRepository(args[1]);
+    await requirePrivate(repository);
+    if (current?.repository !== repository) await saveClaudePlugin(equipHome, { repository });
+    try { await runSync(s); }
+    catch (error) {
+      if (!(error instanceof Error) || error.message !== "Equip synchronization is already running.") throw error;
+      console.log("The active sync worker will publish it. Check equip claude status for completion.");
+      return;
+    }
+    const result = await claudePlugin(equipHome);
+    if (result?.error) throw new Error(result.error);
+    console.log(`Published ${repository} at ${result?.published?.commit.slice(0, 7)}. This computer updates it after every skill change.
+Set it up once in your Claude account: https://claude.ai/customize/plugins, Add > Add marketplace, choose ${repository}, then add the equip plugin.`);
+    return;
   }
   if (command === "history" || command === "note") {
     const s = await state();

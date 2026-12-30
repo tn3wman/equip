@@ -32,6 +32,18 @@ If a CLI update fails, `equip status` reports `lastUpdateError`. Skills continue
 
 `equip status` reports conflicted destinations in `lastError` and keeps `lastSync` at the last complete sweep. Each failure appears once per skill or instruction and message, with its destination count and the first five destinations, such as `ux-council: Canonical skill changed locally and was preserved (61 destinations: aider-desk, antigravity, … +56 more)`. `equip sync` prints the same lines after its count of synchronized installations and exits nonzero when any destination fails or conflicts.
 
+## Claude chat, Cowork, and mobile
+
+These apps read skills from your Claude account, not from your computer. Equip can keep a plugin there current through a private GitHub repository:
+
+1. Create an empty private repository.
+2. On one computer that stays on and can push to it with Git, run `equip claude publish <owner/repo>`. Every enabled skill goes into one plugin, and later syncs push only when a skill changes. Before each push, Equip checks that the repository can't be seen without signing in, and stops if it can.
+3. In Claude, open [Plugins](https://claude.ai/customize/plugins), choose **Add > Add marketplace**, pick the repository, keep **Sync automatically** on, and add the **equip** plugin.
+
+`equip claude status` shows the last published commit. To see whether Claude has it, compare that with the commit under **Add > Manage marketplaces**. If Claude stays behind, choose **Check for updates** there, and review any permission request from the Claude app in your [GitHub settings](https://github.com/settings/installations). `equip claude stop` ends publishing.
+
+Claude Code can load account plugins too, which would list each skill twice on a computer that Equip already syncs. If that happens, run `claude plugin disable equip@synced` there.
+
 ## T3 Code
 
 T3 uses its native Codex and Claude providers to load instructions and skills. Equip discovers their homes from T3's `providerInstances`, using `T3CODE_HOME/userdata/settings.json` when set and `~/.t3/userdata/settings.json` otherwise. Enabled providers with omitted enablement or default homes are included. An explicit provider home takes precedence over its `CODEX_HOME` or `CLAUDE_CONFIG_DIR` environment override. Codex shadow homes and their shared configuration homes are both discovered; linked skill directories remain one physical sync target.
