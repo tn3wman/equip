@@ -74,6 +74,8 @@ interface Journal {
   obsoletePath?: string;
   /** What the obsolete installation held when it was last checked. */
   obsoleteFiles?: Record<string, string>;
+  /** The folder it linked to, when it was a link. */
+  obsoleteSource?: string;
   /** The agent leaving obsoletePath for an installation another agent already committed. */
   joining?: string;
   transactionId?: string;
@@ -241,7 +243,7 @@ async function promoteManagedLink(
   home: string,
   stage: string,
   destination: string,
-  journal: Pick<Journal, "revision" | "skillId" | "expectedFiles" | "obsoletePath" | "obsoleteFiles">,
+  journal: Pick<Journal, "revision" | "skillId" | "expectedFiles" | keyof Obsolete>,
 ): Promise<{ oldPath?: string; transactionId?: string }> {
   if (process.platform !== "win32" && !journal.obsoletePath) {
     await rename(stage, destination);
@@ -287,20 +289,34 @@ async function archiveChanged(
     throw new Error('Local files changed during archival and were preserved');
 }
 
-/** Removes a replaced installation, archiving anything edited since it was last checked. */
+type Obsolete = Pick<Journal, "obsoletePath" | "obsoleteFiles" | "obsoleteSource">;
+
+/**
+ * Removes a replaced installation if it is still the one that was recorded,
+ * archiving anything edited since. Whatever else is there now belongs to the user.
+ */
 async function removeObsolete(
-  journal: Pick<Journal, "obsoletePath" | "obsoleteFiles" | "skillId">,
+  { obsoletePath: path, obsoleteFiles, obsoleteSource, skillId = "" }: Obsolete & Pick<Journal, "skillId">,
+  home: string,
   archive?: RecoveryArchive,
 ) {
-  const path = journal.obsoletePath!;
-  if ((await lstat(path).catch(() => null))?.isDirectory()) {
+  const info = path && await lstat(path).catch(() => null);
+  if (!info) return;
+  if (info.isSymbolicLink()) {
+    if (obsoleteSource && !await pointsTo(path, obsoleteSource)) return;
+    // This link can be the only way to an excluded agent's retained copy.
+    if (obsoleteSource && resolve(obsoleteSource).startsWith(resolve(home, "retained") + sep) &&
+        await lstat(obsoleteSource).catch(() => null)) {
+      const current = await snapshot(obsoleteSource);
+      if (differs(current.hashes, obsoleteFiles)) await archiveChanged(archive, skillId, current, obsoleteSource);
+    }
+  } else if (info.isDirectory()) {
     const current = await snapshot(path);
-    // An interrupted removal leaves some of the checked files, which is not an edit.
-    const remaining = Object.fromEntries(Object.entries(journal.obsoleteFiles ?? {})
+    // An interrupted removal leaves some of the recorded files, which is not an edit.
+    const remaining = Object.fromEntries(Object.entries(obsoleteFiles ?? {})
       .filter(([file]) => file in current.hashes));
-    if (differs(current.hashes, remaining))
-      await archiveChanged(archive, journal.skillId ?? "", current, path);
-  }
+    if (differs(current.hashes, remaining)) await archiveChanged(archive, skillId, current, path);
+  } else return;
   await rm(path, { recursive: true, force: true });
 }
 
@@ -377,12 +393,21 @@ async function recover(home: string, archive?: RecoveryArchive) {
   ) as Journal | null;
   if (!journal) return;
   const ledger = await loadLedger(home);
+  // Folders can be relinked between passes, so the old path may now lead to an
+  // installation that the ledger still lists.
+  const finishRemoval = async () => {
+    const { obsoletePath } = journal;
+    if (!obsoletePath) return;
+    const location = await directoryEntry(obsoletePath);
+    for (const { path: listed } of Object.values(ledger.installs))
+      if (basename(listed) === basename(obsoletePath) && await directoryEntry(listed) === location) return;
+    await removeObsolete(journal, home, archive);
+  };
   if (journal.joining) {
     // The shared installation is complete either way. Until the agent's own record
     // moves, its old installation stays too.
     await rm(journal.oldPath, { recursive: true, force: true });
-    if (ledger.installs[journal.joining]?.path === journal.destination)
-      await removeObsolete(journal, archive);
+    if (ledger.installs[journal.joining]?.path === journal.destination) await finishRemoval();
     await rm(path, { force: true });
     return;
   }
@@ -395,7 +420,7 @@ async function recover(home: string, archive?: RecoveryArchive) {
   );
   if (committed) {
     await rm(journal.oldPath, { recursive: true, force: true });
-    if (journal.obsoletePath) await removeObsolete(journal, archive);
+    await finishRemoval();
   } else if (await lstat(journal.oldPath).catch(() => null)) {
     const destinationInfo = await lstat(journal.destination).catch(() => null);
     if (destinationInfo) {
@@ -440,9 +465,7 @@ async function install(
   release?: boolean;
   receipt: Receipt;
   oldPath?: string;
-  obsoletePath?: string;
-  obsoleteFiles?: Record<string, string>;
-}> {
+} & Obsolete> {
   safeName(skill.name);
   const destination = join(target.path, skill.name);
   const timestamp = new Date().toISOString();
@@ -478,7 +501,7 @@ async function install(
   const obsoletePath =
     previous?.path !== destination ? previous?.path : undefined;
   // What to remove once the replacement is committed; nothing while others use it.
-  let obsolete: Pick<Journal, "obsoletePath" | "obsoleteFiles"> = {};
+  let obsolete: Obsolete = {};
   if (obsoletePath) {
     let oldCanonicalSnapshot:
       | Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
@@ -496,7 +519,10 @@ async function install(
         ? await oldCanonicalSnapshot!
         : { files: [], hashes: { ".": "symlink" } }
       : await snapshot(obsoletePath);
-    if (!keepObsolete) obsolete = { obsoletePath, obsoleteFiles: oldSnapshot.hashes };
+    if (!keepObsolete)
+      obsolete = { obsoletePath, obsoleteFiles: oldSnapshot.hashes,
+        ...(previous?.canonicalPath && await pointsTo(obsoletePath, previous.canonicalPath)
+          ? { obsoleteSource: previous.canonicalPath } : {}) };
     // prepareCanonical has already checked this folder and updated it, so a new
     // revision there is not a local edit.
     const oldCanonicalChanged = previous?.canonicalPath
@@ -1028,8 +1054,9 @@ export async function synchronize(
         await rename(entry.path,old);await rename(stage,entry.path);
       } else await rename(stage,entry.path);
       // Agents in the same folder share this installation, so their records move with it.
+      const location = await directoryEntry(entry.path);
       for (const [otherKey,other] of Object.entries(ledger.installs)) {
-        if (otherKey !== key && (other.path !== entry.path || other.canonicalPath !== entry.canonicalPath ||
+        if (otherKey !== key && (other.skillId !== entry.skillId || await directoryEntry(other.path) !== location || other.canonicalPath !== entry.canonicalPath ||
             other.copied || other.observed)) continue;
         ledger.installs[otherKey] = {...other,canonicalPath:retained,retainedFromCanonical:entry.canonicalPath,transactionId,copied:undefined};
         next.installs[otherKey] = ledger.installs[otherKey];
@@ -1064,6 +1091,8 @@ export async function synchronize(
       for (const user of new Set(users)) if (await directoryEntry(user) === location) return true;
       return false;
     };
+    // Edited folders already archived in this pass, so clean-up does not archive them again.
+    const archivedSources = new Set<string>();
     const excludedLocations = new Map<string, LedgerEntry>();
     for (const entry of Object.values(ledger.installs))
       if (excludedDestination(desired, entry)) excludedLocations.set(await directoryEntry(entry.path), entry);
@@ -1127,12 +1156,19 @@ export async function synchronize(
           const keepObsolete = !!previous && previous.path !== destination && await usedByAnother(previous.path, key, skill);
           let supersededFiles = previous?.files;
           // Replacing an edited folder archives it, then adopts the shared installation.
-          if (sharedVerified && !joins && previous && !previous.observed && previous.path !== destination &&
-              action === "replace" && (await lstat(previous.path).catch(() => null))?.isDirectory()) {
-            const edited = await snapshot(previous.path);
-            if (!keepObsolete) await archiveChanged(archive, skill.id, edited, previous.path);
-            supersededFiles = edited.hashes;
-            joins = true;
+          if (sharedVerified && !joins && previous && !previous.observed && previous.path !== destination && action === "replace") {
+            const linked = !!previous.canonicalPath && await pointsTo(previous.path, previous.canonicalPath);
+            const editedPath = linked ? previous.canonicalPath!
+              : (await lstat(previous.path).catch(() => null))?.isDirectory() ? previous.path : undefined;
+            if (editedPath) {
+              const edited = await snapshot(editedPath);
+              if (!keepObsolete) {
+                await archiveChanged(archive, skill.id, edited, editedPath);
+                archivedSources.add(editedPath);
+              }
+              supersededFiles = edited.hashes;
+              joins = true;
+            }
           }
           const superseded = joins && previous.path !== destination &&
             await directoryEntry(previous.path) !== await directoryEntry(destination) ? previous.path : undefined;
@@ -1142,6 +1178,15 @@ export async function synchronize(
           // the new name as occupied.
           const siblingRenamed = !!shared && !!previous && !previous.observed && previous.path !== destination &&
             !(await lstat(previous.path).catch(() => null));
+          // Re-enabling an agent moves its link off its retained copy, so an edit there is archived first.
+          if (previous?.canonicalPath && previous.retainedFromCanonical && previous.path === destination &&
+              await pointsTo(destination, previous.canonicalPath)) {
+            const kept = await snapshot(previous.canonicalPath);
+            if (differs(kept.hashes, previous.files)) {
+              await archiveChanged(archive, skill.id, kept, previous.canonicalPath);
+              archivedSources.add(previous.canonicalPath);
+            }
+          }
           const sharedPrevious = shared && (!previous || joins || siblingRenamed || previous.observed && previous.canonicalPath === shared.canonicalPath)
             ? { ...shared, agent: target.id, profile: target.profile, project: target.project }
             : previous;
@@ -1173,12 +1218,13 @@ export async function synchronize(
               resolve(previous.canonicalPath) !== resolve(entry.canonicalPath ?? previous.canonicalPath))
               renamedCanonicals.set(previous.canonicalPath,
                 [...(renamedCanonicals.get(previous.canonicalPath) ?? []), previous.files]);
-            const obsolete = superseded && synchronized && !keepObsolete
-              ? { obsoletePath: superseded, obsoleteFiles: supersededFiles, skillId: skill.id }
-              : { obsoletePath: result.obsoletePath, obsoleteFiles: result.obsoleteFiles, skillId: skill.id };
+            const joined = !!superseded && synchronized && !keepObsolete;
+            const obsolete: Obsolete & { skillId: string } = joined
+              ? { obsoletePath: superseded, obsoleteFiles: supersededFiles, obsoleteSource: previous!.canonicalPath, skillId: skill.id }
+              : { obsoletePath: result.obsoletePath, obsoleteFiles: result.obsoleteFiles, obsoleteSource: result.obsoleteSource, skillId: skill.id };
             // Journaled first, so that a pass stopped right after the ledger is saved
             // still removes the old installation.
-            if (superseded && obsolete.obsoletePath === superseded)
+            if (joined)
               await saveJsonAtomic(join(home, "transaction.json"), {
                 destination, stage: `${destination}.equip-stage-${randomUUID()}`,
                 oldPath: result.oldPath ?? `${destination}.equip-old-${randomUUID()}`, hadOld: true,
@@ -1193,10 +1239,13 @@ export async function synchronize(
               );
             let obsoleteRemoved = true;
             if (obsolete.obsoletePath)
-              await removeObsolete(obsolete, archive).catch(() => { obsoleteRemoved = false; });
+              await removeObsolete(obsolete, home, archive).catch(() => { obsoleteRemoved = false; });
             // A stranded old root stays journaled until recovery removes it.
             if (!obsoleteRemoved)
-              await recover(home, archive).catch((error) => { halted = error; });
+              await recover(home, archive).catch((error) => {
+                halted = error;
+                if (joined) result.receipt = { ...result.receipt, status: "failed", message: haltedMessage() };
+              });
             else if (result.oldPath || obsolete.obsoletePath)
               await rm(join(home, "transaction.json"), { force: true }).catch(
                 () => {},
@@ -1445,7 +1494,11 @@ export async function synchronize(
     for (const skillDir of await readdir(retainedRoot,{withFileTypes:true}).catch(()=>[])) if (skillDir.isDirectory())
       for (const snapshotDir of await readdir(join(retainedRoot,skillDir.name),{withFileTypes:true}).catch(()=>[])) if (snapshotDir.isDirectory()) {
         const path=join(retainedRoot,skillDir.name,snapshotDir.name);
-        if (!referenced.has(await identity(path))) await rm(path,{recursive:true,force:true});
+        if (referenced.has(await identity(path))) continue;
+        // The folder name is the revision Equip stored, so an edit shows as a mismatch.
+        // A released link can still lead to it, so only an archived edit is removed.
+        if (!archivedSources.has(path) && portableFilesRevision((await snapshot(path)).files) !== snapshotDir.name) continue;
+        await rm(path,{recursive:true,force:true});
       }
     return receipts;
   } finally {

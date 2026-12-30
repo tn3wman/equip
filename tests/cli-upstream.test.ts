@@ -41,12 +41,12 @@ test("a runtime that cannot be bound completely is refused", async (t) => {
   const agent = (id: string, extra = {}) =>
     ({ id, name: id, projectSkillsDir: ".agents/skills", globalSkillsDir: join(root, id), universal: true, ...extra });
   const complete = [agent("claude-code"), agent("codex")];
-  const use = async (name: string, agents: unknown[] | undefined, options: { version?: string; detected?: string[]; parser?: string } = {}) => {
+  const use = async (name: string, agents: unknown[] | undefined, options: { version?: string; detected?: string[]; parser?: string; reads?: string } = {}) => {
     const directory = join(root, name);
     await mkdir(join(directory, "dist/_chunks"), { recursive: true });
     await writeFile(join(directory, "package.json"), JSON.stringify({ type: "module", version: "99.0.0" }));
     if (agents) await writeFile(join(directory, "dist/index.mjs"),
-      `export const version=${JSON.stringify(options.version ?? "99.0.0")};export const getSupportedAgents=()=>(${JSON.stringify(agents)});export const detectAgents=async()=>({agents:${JSON.stringify((options.detected ?? []).map((id) => ({ id })))}});`);
+      `export const version=${JSON.stringify(options.version ?? "99.0.0")};${options.reads ?? "const reads=()=>[process.env.CLAUDE_CONFIG_DIR,process.env.CODEX_HOME]"};export const getSupportedAgents=()=>(reads(),${JSON.stringify(agents)});export const detectAgents=async()=>({agents:${JSON.stringify((options.detected ?? []).map((id) => ({ id })))}});`);
     if (options.parser) await writeFile(join(directory, "dist/_chunks/parser.mjs"), options.parser);
     process.env.EQUIP_SKILLS_ROOT = directory;
   };
@@ -64,6 +64,7 @@ test("a runtime that cannot be bound completely is refused", async (t) => {
     ["windows-project-folder", [...complete, agent("other", { projectSkillsDir: "C:\\skills" })]],
     ["other-version", complete, { version: "98.0.0" }],
     ["unknown-detection", complete, { detected: ["unknown"] }],
+    ["profile-folders-read-too-early", complete, { reads: "const early=[process.env.CLAUDE_CONFIG_DIR,process.env.CODEX_HOME],reads=()=>early" }],
   ];
   for (const [name, agents, options] of refused) {
     await use(name, agents, options);

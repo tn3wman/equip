@@ -311,6 +311,7 @@ function pick(environment: UpstreamEnvironmentOverrides, names: string[]) {
 // profiles.ts discovers these two by name. A release without them would look like
 // every Claude and Codex profile had been uninstalled, and remove its skills.
 const requiredAgents = ["claude-code", "codex"];
+const profileVariables = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
 function insideProject(path: unknown) {
   return typeof path === "string" && !!path && !win32.isAbsolute(path) && !/^[A-Za-z]:/.test(path) &&
@@ -372,6 +373,9 @@ function environmentNames(upstream: Upstream, home: string) {
       // Without overrides, every global folder comes from the runtime itself.
       if (binding.agents.some((agent) => agent.globalPath && !isAbsolute(agent.globalPath)))
         throw signatureChanged(upstream.version, "agent definitions");
+      // A runtime that settles these before it is asked would ignore each profile's own folder.
+      if (!profileVariables.every((name) => binding.environmentNames.includes(name)))
+        throw signatureChanged(upstream.version, "profile folders");
       return binding.environmentNames;
     });
     probes.set(key, probe);
