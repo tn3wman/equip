@@ -42,7 +42,11 @@ export async function syncLocalSkills(home: string, targets: AgentTarget[], desi
     for (const entry of await readdir(root, { withFileTypes: true }).catch(error => { if (error.code === "ENOENT") return []; throw error; })) {
       if (entry.name.startsWith(".") || entry.name.includes(".equip-")) continue;
       const path = join(root, entry.name);
-      if (!(await stat(join(path, "SKILL.md")).catch(() => null))?.isFile()) continue;
+      if (!(await stat(join(path, "SKILL.md")).catch(() => null))?.isFile()) {
+        const prior = seen[await realpath(path).catch(() => path)];
+        if (prior) unpublished.push(prior.name);
+        continue;
+      }
       candidates.add(await realpath(path));
     }
   }
@@ -63,7 +67,7 @@ export async function syncLocalSkills(home: string, targets: AgentTarget[], desi
         copies.add(portableFilesRevision(local.files));
         newCopies.set(local.name, copies);
       }
-    } catch (error) { failed(path, [basename(path)], error instanceof Error ? error.message : String(error)); }
+    } catch (error) { failed(path, [basename(path), seen[path]?.name ?? ""], error instanceof Error ? error.message : String(error)); }
   }
   // Inspect every unknown copy before publishing any of them. Directory order
   // must not choose the winner when multiple profiles already disagree.

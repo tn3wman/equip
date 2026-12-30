@@ -117,12 +117,12 @@ test("a computer records why it changed a skill or instructions, and every compu
     assert.equal(await readFile(skillPath, "utf8"), source.replace("Original", "Third"));
 
     // A new skill's first publication and a change to the executable status can be described too.
-    await mkdir(join(writer.home, "skills/fresh"));
-    await writeFile(join(writer.home, "skills/fresh/SKILL.md"), source.replace("name: noted", "name: fresh"));
+    await mkdir(join(writer.home, "skills/other-folder"));
+    await writeFile(join(writer.home, "skills/other-folder/SKILL.md"), source.replace("name: noted", "name: fresh"));
     const fresh = await cli(writer.home, ["note", "fresh", "First publication"]);
     assert.equal(fresh.code, 0, fresh.output);
-    // An edit that can't be published leaves the published revision's reason alone.
-    const freshPath = join(writer.home, "skills/fresh/SKILL.md"), freshSource = await readFile(freshPath, "utf8");
+    // An edit that can't be published leaves the published revision's reason alone, whatever its folder is called.
+    const freshPath = join(writer.home, "skills/other-folder/SKILL.md"), freshSource = await readFile(freshPath, "utf8");
     await writeFile(freshPath, freshSource.replace("description: History fixture", "description:"));
     const invalid = await cli(writer.home, ["note", "fresh", "Describes an unpublished edit"]);
     assert.equal(invalid.code, 1, invalid.output);

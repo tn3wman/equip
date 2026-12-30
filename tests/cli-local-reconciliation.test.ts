@@ -195,3 +195,40 @@ test("different preexisting folders with the same new skill name wait for review
   assert.equal(await readFile(join(first, "SKILL.md"), "utf8"), contents("shared-name", "# First copy"));
   assert.equal(await readFile(join(second, "SKILL.md"), "utf8"), contents("shared-name", "# Second copy"));
 });
+
+test("every edit that stays unpublished names its skill, whatever its folder is called", async (t) => {
+  const failures: Record<string, (path: string, root: string) => Promise<unknown>> = {
+    "blank description": path => writeFile(join(path, "SKILL.md"), contents("subject", "# Edited").replace("Fixture", "")),
+    "unreadable frontmatter": path => writeFile(join(path, "SKILL.md"), "# No frontmatter"),
+    "missing SKILL.md": path => rm(join(path, "SKILL.md")),
+    "refused by Equip": path => writeFile(join(path, "SKILL.md"), contents("subject", "# Refused")),
+    "two different edits": async (path, root) => {
+      await writeFile(join(path, "SKILL.md"), contents("subject", "# Edited"));
+      await localFolder(root, "zz-copy", "subject", "# Edited differently");
+    },
+  };
+  for (const folder of ["subject", "other-folder"]) for (const [failure, edit] of Object.entries(failures))
+    await t.test(`${failure} in ${folder}`, async () => {
+      const root = await mkdtemp(join(tmpdir(), "equip-local-unpublished-"));
+      try {
+        const home = join(root, "equip"), target = join(root, "codex");
+        const path = await localFolder(target, folder, "subject", "# Original");
+        await localFolder(target, "valid", "valid", "# Original");
+        let skills: Skill[] = [];
+        const publish = async (publication: LocalPublication) => {
+          const content = publication.files[0].content;
+          if (content.includes("# Refused")) throw new Error("The Equip revision changed.");
+          const revision = createHash("sha256").update(content).digest("hex");
+          skills = [...skills.filter(item => item.name !== publication.name), skill(publication.name, content, revision)];
+          return { id: `skill-${publication.name}`, revision, changed: true };
+        };
+        const sync = () => syncLocalSkills(home, [{ id: "codex", path: target }], desired(skills), publish);
+        assert.deepEqual((await sync()).unpublished, []);
+        await edit(path, target);
+        await localFolder(target, "valid", "valid", "# Edited");
+        const { unpublished } = await sync();
+        assert.ok(unpublished.includes("subject"), JSON.stringify(unpublished));
+        assert.ok(!unpublished.includes("valid"), JSON.stringify(unpublished));
+      } finally { await rm(root, { recursive: true, force: true }); }
+    });
+});
