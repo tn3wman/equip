@@ -44,7 +44,7 @@ export async function syncLocalSkills(home: string, targets: AgentTarget[], desi
       const path = join(root, entry.name);
       if (!(await stat(join(path, "SKILL.md")).catch(() => null))?.isFile()) {
         const prior = seen[await realpath(path).catch(() => path)];
-        if (prior) unpublished.push(prior.name);
+        if (prior) failed(path, [prior.name], "SKILL.md is missing, so this folder was not published.");
         continue;
       }
       candidates.add(await realpath(path));

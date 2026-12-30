@@ -226,7 +226,8 @@ test("every edit that stays unpublished names its skill, whatever its folder is 
         assert.deepEqual((await sync()).unpublished, []);
         await edit(path, target);
         await localFolder(target, "valid", "valid", "# Edited");
-        const { unpublished } = await sync();
+        const { errors, unpublished } = await sync();
+        assert.ok(errors.length);
         assert.ok(unpublished.includes("subject"), JSON.stringify(unpublished));
         assert.ok(!unpublished.includes("valid"), JSON.stringify(unpublished));
       } finally { await rm(root, { recursive: true, force: true }); }
