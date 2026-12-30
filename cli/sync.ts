@@ -214,7 +214,7 @@ async function linkTarget(path: string) {
 
 async function pointsTo(path: string, expected: string) {
   const info = await lstat(path).catch(() => null);
-  return !!info?.isSymbolicLink() && await linkTarget(path).catch(() => undefined) === await physical(expected);
+  return !!info?.isSymbolicLink() && await linkTarget(path) === await physical(expected);
 }
 
 /** One name per directory entry, however its folder is reached. */
@@ -1297,8 +1297,8 @@ export async function synchronize(
       Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
     >();
     const protectedCanonicals = new Set<string>();
-    // Folders whose last installation was removed, with the content checked then.
-    const canonicalGcCandidates = new Map<string, Record<string, string>>();
+    // Folders whose last installation was removed, with the content that is safe to delete.
+    const canonicalGcCandidates = new Map<string, { skillId: string; known: Record<string, string>[] }>();
     for (const [key, old] of Object.entries(ledger.installs))
       if (!wanted.has(key)) {
         if (excludedDestination(desired, old)) continue;
@@ -1350,21 +1350,30 @@ export async function synchronize(
             path: old.path, timestamp: new Date().toISOString() });
           continue;
         }
-        const oldInfo = await lstat(old.path);
-        const managedLink = !!old.canonicalPath && !old.copied &&
-          await pointsTo(old.path, old.canonicalPath);
-        let current = oldInfo.isSymbolicLink()
-          ? { files: [], hashes: { ".": "symlink" } }
-          : await snapshot(old.path);
-        let stored: Record<string, string> | undefined;
-        if (old.canonicalPath) {
-          let canonicalSnapshot = removalCanonicalSnapshots.get(old.canonicalPath);
-          if (!canonicalSnapshot) {
-            canonicalSnapshot = snapshot(old.canonicalPath);
-            removalCanonicalSnapshots.set(old.canonicalPath, canonicalSnapshot);
+        let oldInfo: Awaited<ReturnType<typeof lstat>>, managedLink: boolean, current: Awaited<ReturnType<typeof snapshot>>;
+        try {
+          oldInfo = await lstat(old.path);
+          managedLink = !!old.canonicalPath && !old.copied &&
+            await pointsTo(old.path, old.canonicalPath);
+          current = oldInfo.isSymbolicLink()
+            ? { files: [], hashes: { ".": "symlink" } }
+            : await snapshot(old.path);
+          if (managedLink && old.canonicalPath) {
+            let canonicalSnapshot = removalCanonicalSnapshots.get(old.canonicalPath);
+            if (!canonicalSnapshot) {
+              canonicalSnapshot = snapshot(old.canonicalPath);
+              removalCanonicalSnapshots.set(old.canonicalPath, canonicalSnapshot);
+            }
+            current = await canonicalSnapshot;
           }
-          stored = (await canonicalSnapshot).hashes;
-          if (managedLink) current = await canonicalSnapshot;
+        } catch (error) {
+          // Stopping here would forget the stores of the skills already removed in this pass.
+          if (old.canonicalPath) protectedCanonicals.add(old.canonicalPath);
+          receipts.push({ skillId: old.skillId, agent: old.agent, profile: old.profile,
+            project: old.project, revision: old.revision, status: "failed",
+            message: error instanceof Error ? error.message : String(error),
+            path: old.path, timestamp: new Date().toISOString() });
+          continue;
         }
         // Another agent's update may have moved the store past this entry's revision.
         const store = await canonicals.get(old.skillId)?.catch(() => undefined);
@@ -1400,7 +1409,12 @@ export async function synchronize(
             }
           }
           await rm(old.path, { recursive: true, force: true });
-          if (old.canonicalPath && stored) canonicalGcCandidates.set(old.canonicalPath, stored);
+          if (old.canonicalPath)
+            canonicalGcCandidates.set(old.canonicalPath, { skillId: old.skillId, known: [
+              ...(canonicalGcCandidates.get(old.canonicalPath)?.known ?? []),
+              managedLink ? current.hashes : old.files,
+              ...(store && !store.conflict ? [store.hashes] : []),
+            ] });
           delete next.installs[key];
           receipts.push({
             skillId: old.skillId,
@@ -1464,10 +1478,15 @@ export async function synchronize(
     const protectedSources = new Set(await Promise.all(
       [...protectedCanonicals].map(physical),
     ));
-    for (const [path, checked] of canonicalGcCandidates) {
+    for (const [path, { skillId, known }] of canonicalGcCandidates) {
       const source = await physical(path);
       if (referenced.has(source) || protectedSources.has(source)) continue;
-      if (differs((await snapshot(path)).hashes, checked)) continue;
+      // Anything else there was edited since, so it goes only once it is archived.
+      try {
+        if (!await present(path)) continue;
+        const current = await snapshot(path);
+        if (known.every((hashes) => differs(current.hashes, hashes))) await archiveChanged(archive, skillId, current, path);
+      } catch { continue; }
       await rm(path, { recursive: true, force: true });
     }
     // A released (preserved or imported) installation can still be a link to
