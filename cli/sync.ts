@@ -169,6 +169,17 @@ async function snapshot(
   await walk(root);
   return { files, hashes };
 }
+type Snapshots = Map<string, ReturnType<typeof snapshot>>;
+/** Reads a folder once per pass. A failure is reported to whoever uses the result, even if nobody does. */
+function snapshotOnce(snapshots: Snapshots, path: string) {
+  let taken = snapshots.get(path);
+  if (!taken) {
+    taken = snapshot(path);
+    taken.catch(() => {});
+    snapshots.set(path, taken);
+  }
+  return taken;
+}
 function desiredHashes(files: SkillFile[]) {
   return fileHashes(files);
 }
@@ -332,11 +343,15 @@ async function removeObsolete(
   await rm(path, { recursive: true, force: true });
 }
 
+/** An excluded installation that could not be checked, so it may still follow the shared store. */
+interface Unchecked { entry: LedgerEntry; error: unknown }
+
 async function prepareCanonical(
   skill: Skill,
   home: string,
   entries: LedgerEntry[],
   replace: boolean,
+  unchecked: Unchecked[],
   archive?: RecoveryArchive,
 ): Promise<CanonicalState> {
   safeName(skill.name);
@@ -371,6 +386,10 @@ async function prepareCanonical(
           message: "Canonical skill changed locally and was preserved",
         },
       };
+    const following = unchecked.find(({ entry }) => basename(entry.canonicalPath!) === skill.name);
+    if (following)
+      throw new Error(`Not updated: ${following.entry.agent} is excluded from sync on this computer, and its folder could not be checked: ${
+        following.error instanceof Error ? following.error.message : String(following.error)}`);
     const locallyChanged = !baselines.some((baseline) => !differs(current.hashes, baseline));
     if (locallyChanged && (replace || entries.some((entry) => entry.canonicalPath === path && !entry.observed)))
       await archiveChanged(archive, skill.id, current, path);
@@ -466,10 +485,7 @@ async function install(
   action: string | undefined,
   home: string,
   canonical: CanonicalState,
-  canonicalSnapshots: Map<
-    string,
-    Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
-  >,
+  canonicalSnapshots: Snapshots,
   archive?: RecoveryArchive,
   { sharedVerified = false, keepObsolete = false } = {},
 ): Promise<{
@@ -515,16 +531,8 @@ async function install(
   // What to remove once the replacement is committed; nothing while others use it.
   let obsolete: Obsolete = {};
   if (obsoletePath) {
-    let oldCanonicalSnapshot:
-      | Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
-      | undefined;
-    if (previous?.canonicalPath) {
-      oldCanonicalSnapshot = canonicalSnapshots.get(previous.canonicalPath);
-      if (!oldCanonicalSnapshot) {
-        oldCanonicalSnapshot = snapshot(previous.canonicalPath);
-        canonicalSnapshots.set(previous.canonicalPath, oldCanonicalSnapshot);
-      }
-    }
+    const oldCanonicalSnapshot = previous?.canonicalPath
+      ? snapshotOnce(canonicalSnapshots, previous.canonicalPath) : undefined;
     const oldInfo = await lstat(obsoletePath).catch(() => null);
     // Read before the checks below, so a link replaced after them is not taken for this one.
     const obsoleteSource = oldInfo?.isSymbolicLink() ? await linkTarget(obsoletePath) : undefined;
@@ -561,14 +569,9 @@ async function install(
           realpath(previous.canonicalPath).catch(() => undefined),
           realpath(canonical.path).catch(() => undefined),
         ]);
-      let canonicalSnapshot = canonicalSnapshots.get(canonical.path);
-      if (!canonicalSnapshot) {
-        canonicalSnapshot = snapshot(canonical.path);
-        canonicalSnapshots.set(canonical.path, canonicalSnapshot);
-      }
       if (oldTarget && oldTarget === destinationTarget &&
           oldTarget === previousCanonicalTarget && oldTarget === canonicalTarget &&
-          !differs((await canonicalSnapshot).hashes, desired)) {
+          !differs((await snapshotOnce(canonicalSnapshots, canonical.path)).hashes, desired)) {
         const [oldParent, destinationParent] = await Promise.all([
           realpath(dirname(obsoletePath)).catch(() => undefined),
           realpath(dirname(destination)).catch(() => undefined),
@@ -734,13 +737,8 @@ async function install(
         realpath(destination).catch(() => undefined),
         realpath(previous.canonicalPath).catch(() => undefined),
       ]);
-      let canonicalSnapshot = canonicalSnapshots.get(previous.canonicalPath);
-      if (!canonicalSnapshot) {
-        canonicalSnapshot = snapshot(previous.canonicalPath);
-        canonicalSnapshots.set(previous.canonicalPath, canonicalSnapshot);
-      }
       if (destinationTarget && destinationTarget === previousCanonicalTarget &&
-          !differs((await canonicalSnapshot).hashes, desired)) {
+          !differs((await snapshotOnce(canonicalSnapshots, previous.canonicalPath)).hashes, desired)) {
         const stage = `${destination}.equip-stage-${randomUUID()}`;
         await createManagedLink(canonical.path, stage);
         try {
@@ -1039,8 +1037,7 @@ export async function synchronize(
       installs: { ...ledger.installs },
     };
     // Retained destinations share one immutable snapshot for each old revision.
-    // Excluded installations that could not be checked still follow the shared store.
-    const unchecked: Array<{ entry: LedgerEntry; error: unknown }> = [];
+    const unchecked: Unchecked[] = [];
     for (const [key, entry] of Object.entries(ledger.installs)) {
       if (!excludedDestination(desired, entry) || !entry.canonicalPath || entry.copied || entry.retainedFromCanonical) continue;
       try { if (!await pointsTo(entry.path, entry.canonicalPath)) continue; }
@@ -1094,10 +1091,7 @@ export async function synchronize(
     // installation last verified there.
     const renamedCanonicals = new Map<string, Record<string, string>[]>();
     const canonicals = new Map<string, Promise<CanonicalState>>();
-    const canonicalSnapshots = new Map<
-      string,
-      Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
-    >();
+    const canonicalSnapshots: Snapshots = new Map();
     // An agent leaving a folder must not take the installation of one that stays,
     // whichever path that agent reaches it by.
     const usedByAnother = async (path: string, key: string, skill: Skill) => {
@@ -1132,15 +1126,6 @@ export async function synchronize(
             path: destination, timestamp: new Date().toISOString() });
           continue;
         }
-        const following = unchecked.find(({ entry }) => entry.skillId === skill.id && entry.revision !== skill.revision);
-        if (following) {
-          const { entry, error } = following;
-          receipts.push({ skillId: skill.id, agent: target.id, profile: target.profile,
-            project: target.project, revision: ledger.installs[key]?.revision ?? "", status: "failed",
-            message: `Not updated: ${entry.agent} is excluded from sync on this computer, and its folder could not be checked: ${error instanceof Error ? error.message : String(error)}`,
-            path: ledger.installs[key]?.path ?? destination, timestamp: new Date().toISOString() });
-          continue;
-        }
         if (halted) {
           receipts.push({ skillId: skill.id, agent: target.id, profile: target.profile,
             project: target.project, revision: ledger.installs[key]?.revision ?? "", status: "failed",
@@ -1159,6 +1144,7 @@ export async function synchronize(
               Object.entries(desired.resolutions).some(
                 ([key, action]) => key.startsWith(`${skill.id}:`) && action === "replace",
               ),
+              unchecked,
               archive,
             );
             canonicals.set(skill.id, canonical);
@@ -1311,10 +1297,7 @@ export async function synchronize(
           .map((s) => keyFor(s, t)),
       ),
     );
-    const removalCanonicalSnapshots = new Map<
-      string,
-      Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
-    >();
+    const removalCanonicalSnapshots: Snapshots = new Map();
     const protectedCanonicals = new Set<string>();
     // Folders whose last installation was removed, with the content that is safe to delete.
     const canonicalGcCandidates = new Map<string, { skillId: string; known: Record<string, string>[] }>();
@@ -1386,14 +1369,8 @@ export async function synchronize(
           current = oldInfo.isSymbolicLink()
             ? { files: [], hashes: { ".": "symlink" } }
             : await snapshot(old.path);
-          if (managedLink && old.canonicalPath) {
-            let canonicalSnapshot = removalCanonicalSnapshots.get(old.canonicalPath);
-            if (!canonicalSnapshot) {
-              canonicalSnapshot = snapshot(old.canonicalPath);
-              removalCanonicalSnapshots.set(old.canonicalPath, canonicalSnapshot);
-            }
-            current = await canonicalSnapshot;
-          }
+          if (managedLink && old.canonicalPath)
+            current = await snapshotOnce(removalCanonicalSnapshots, old.canonicalPath);
         } catch (error) { failed(error); continue; }
         // Another agent's update may have moved the store past this entry's revision.
         const store = await canonicals.get(old.skillId)?.catch(() => undefined);
@@ -1489,23 +1466,27 @@ export async function synchronize(
     next.generation = desired.generation;
     await saveJsonAtomic(join(home, "ledger.json"), next);
     // Different spellings can refer to the same store (e.g. /var and
-    // /private/var on macOS). Protect the physical source of observed links.
-    // The recorded spelling counts too, in case the physical one cannot be read.
-    const spellings = async (paths: string[]) => new Set((await Promise.all(
-      paths.map(async (path) => [resolve(path), await physical(path)]))).flat());
-    const referenced = await spellings(Object.values(next.installs)
-      .map((entry) => entry.canonicalPath)
-      .filter((path): path is string => !!path));
-    const protectedSources = await spellings([...protectedCanonicals]);
-    const inUse = (path: string, source: string) =>
-      [resolve(path), source].some((spelling) => referenced.has(spelling) || protectedSources.has(spelling));
+    // /private/var on macOS). Protect the physical source of observed links,
+    // and keep a folder whenever a failed lookup leaves that in doubt.
+    const locate = (path: string) => realpath(path).catch(ifAbsent(resolve(path))).catch(() => undefined);
+    const used = new Set<string>(), unlocated = new Set<string>();
+    for (const path of new Set([...protectedCanonicals, ...Object.values(next.installs).map((entry) => entry.canonicalPath)])) {
+      if (!path) continue;
+      const source = await locate(path);
+      used.add(source ?? resolve(path));
+      if (!source) unlocated.add(basename(path));
+    }
+    const unusedSource = async (path: string) => {
+      const source = await locate(path);
+      return source && !used.has(source) && !unlocated.has(basename(path)) ? source : undefined;
+    };
     for (const [path, { skillId, known }] of canonicalGcCandidates) {
-      if (inUse(path, await physical(path))) continue;
+      if (!await unusedSource(path)) continue;
       // Anything else there was edited since, so it goes only once it is archived.
       try {
         const info = await present(path);
-        if (!info) continue;
         // A link put here leads to files that are not Equip's, so only the link goes.
+        if (!info?.isDirectory() && !info?.isSymbolicLink()) continue;
         if (info.isDirectory()) {
           const current = await snapshot(path);
           if (known.every((hashes) => differs(current.hashes, hashes))) await archiveChanged(archive, skillId, current, path);
@@ -1539,8 +1520,8 @@ export async function synchronize(
       return false;
     };
     for (const [path, baselines] of renamedCanonicals) {
-      const source = await physical(path);
-      if (inUse(path, source) || await linkedFromTarget(path, source)) continue;
+      const source = await unusedSource(path);
+      if (!source || await linkedFromTarget(path, source)) continue;
       // Keep anything edited since Equip last verified it; only an untouched
       // copy of the previous revision is safe to delete without archiving.
       const current = await snapshot(path).catch(() => null);
@@ -1551,7 +1532,7 @@ export async function synchronize(
     for (const skillDir of await readdir(retainedRoot,{withFileTypes:true}).catch(()=>[])) if (skillDir.isDirectory())
       for (const snapshotDir of await readdir(join(retainedRoot,skillDir.name),{withFileTypes:true}).catch(()=>[])) if (snapshotDir.isDirectory()) {
         const path=join(retainedRoot,skillDir.name,snapshotDir.name);
-        if (inUse(path, await physical(path))) continue;
+        if (!await unusedSource(path)) continue;
         // The folder name is the revision Equip stored, with an id when that name was taken, so an edit shows as a mismatch.
         // A released link can still lead to it, so an edit is removed only as it was archived.
         const { files, hashes } = await snapshot(path), archived = archivedSources.get(path);

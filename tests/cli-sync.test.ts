@@ -1742,6 +1742,75 @@ test("an excluded agent that cannot be checked is not updated, and other skills 
   });
 });
 
+test("replacing an edited skill waits while an excluded agent that shares it cannot be checked", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-replace-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+  const read = () => Promise.all(agents.map(agent => readFile(join(agent.path, "demo/SKILL.md"), "utf8")));
+  await synchronize(desired([skill("one")]), agents, home);
+  await writeFile(join(home, "skills/demo/SKILL.md"), "my edit");
+  const replace: DesiredState = { ...desired([skill("one")]), generation: 2, excludedAgents: [{ agent: "opencode" }], resolutions: { "s1:codex": "replace" } };
+  const restore = unreadableOnce(join(agents[1].path, "demo"));
+  try { assert.equal((await synchronize(replace, agents, home))[0].status, "failed"); } finally { restore(); }
+  assert.deepEqual(await read(), ["my edit", "my edit"]);
+  assert.equal((await synchronize(replace, agents, home))[0].status, "synchronized");
+  assert.deepEqual(await read(), ["one", "my edit"]);
+});
+
+test("a renamed skill still installs while an excluded agent keeps the old one out of reach", { skip: !permissionsApply }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-rename-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+  await synchronize(desired([skill("one")]), agents, home);
+  const renamed = { ...desired([{ ...skill("two", "r2"), name: "renamed" }]), generation: 2, excludedAgents: [{ agent: "opencode" }] };
+  assert.equal((await denied(agents[1].path, () => synchronize(renamed, agents, home)))[0].status, "synchronized");
+  assert.equal(await readFile(join(agents[0].path, "renamed/SKILL.md"), "utf8"), "two");
+  assert.equal(await readFile(join(agents[1].path, "demo/SKILL.md"), "utf8"), "one");
+});
+
+test("clean-up keeps a store whose location cannot be confirmed", async t => {
+  for (const failing of ["the removed agent's path", "the remaining agent's path"]) await t.test(failing, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "equip-spelling-")));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const real = join(root, "real-state"), linked = join(root, "state");
+    await mkdir(real);
+    await symlink(real, linked, "junction");
+    const agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+    await synchronize(desired([skill("one")]), agents, linked);
+    // The same home reached by its other path leaves both spellings in the ledger.
+    const ledgerPath = join(real, "ledger.json"), ledger = JSON.parse(await readFile(ledgerPath, "utf8"));
+    const kept = ledger.installs[Object.keys(ledger.installs).find(key => key.includes("codex"))!];
+    kept.canonicalPath = join(real, "skills/demo");
+    await writeFile(ledgerPath, JSON.stringify(ledger));
+    const store = join(failing.includes("removed") ? linked : real, "skills/demo");
+    const lookup = fsPromises.realpath;
+    let removed = false;
+    const set = (value: unknown) => { (fsPromises as { realpath: unknown }).realpath = value; syncBuiltinESMExports(); };
+    set(async (path: string) => {
+      // Only clean-up runs after the removed agent's link is gone.
+      removed ||= !existsSync(join(agents[1].path, "demo"));
+      if (removed && String(path) === store) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return lookup(path);
+    });
+    try { await synchronize({ ...desired([skill("one")]), generation: 2 }, [agents[0]], real); }
+    finally { set(lookup); }
+    assert.ok(removed);
+    assert.equal(await readFile(join(agents[0].path, "demo/SKILL.md"), "utf8"), "one");
+  });
+});
+
+test("re-including an agent whose retained copy cannot be read fails without stopping Equip", { skip: !permissionsApply }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "equip-retained-denied-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), agent = { id: "codex", path: join(root, "agents") }, moved = [{ ...agent, path: join(root, "moved") }];
+  await synchronize(desired([skill("one")]), [agent], home);
+  await synchronize({ ...desired([skill("one")]), generation: 2, excludedAgents: [{ agent: "codex" }] }, [agent], home);
+  const included = { ...desired([skill("one")]), generation: 3 };
+  assert.equal((await denied(join(home, "retained/skills/s1"), () => synchronize(included, moved, home)))[0].status, "failed");
+  assert.equal((await synchronize(included, moved, home))[0].status, "synchronized");
+  assert.equal(await readFile(join(moved[0].path, "demo/SKILL.md"), "utf8"), "one");
+});
+
 test("a failed pass has finished writing the store before it returns", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-finished-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1792,7 +1861,7 @@ test("a skill that cannot be checked for removal does not stop the others, and i
 
 test("removing a skill deletes its store only as Equip left it, or once an edit is archived", async t => {
   for (const kind of ["link", "copy"] as const)
-    for (const change of ["none", "edited before its check", "edited after its check", "unreadable", "missing", "linked elsewhere"] as const) {
+    for (const change of ["none", "edited before its check", "edited after its check", "unreadable", "missing", "linked elsewhere", "a file"] as const) {
       if (change === "unreadable" && (kind === "link" || !permissionsApply)) continue;
       await t.test(`${kind}, ${change}`, async t => {
         const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-removal-")));
@@ -1807,6 +1876,7 @@ test("removing a skill deletes its store only as Equip left it, or once an edit 
         await writeFile(join(agent.path, "last/SKILL.md"), "edit");
         if (change === "unreadable") await chmod(file, 0);
         if (change === "missing") await rm(store, { recursive: true });
+        if (change === "a file") { await rm(store, { recursive: true }); await writeFile(store, "private"); }
         if (change === "linked elsewhere") {
           await rename(store, join(root, "mine"));
           await writeFile(join(root, "mine/notes.txt"), "private");
@@ -1820,10 +1890,10 @@ test("removing a skill deletes its store only as Equip left it, or once an edit 
               await writeFile(file, "my edit");
           });
         const status = receipts.find(receipt => receipt.skillId === "s1")?.status;
-        const reported = kind === "link" && ["edited before its check", "missing", "linked elsewhere"].includes(change);
-        assert.equal(status, reported ? "conflicted" : "synchronized");
+        const reported = kind === "link" && ["edited before its check", "missing", "linked elsewhere", "a file"].includes(change);
+        assert.equal(status, !reported ? "synchronized" : change === "a file" ? "failed" : "conflicted");
         assert.equal(!!await lstat(join(agent.path, "demo")).catch(() => null), reported);
-        assert.equal(!!await lstat(store).catch(() => null), change !== "missing" && (reported || change === "unreadable"));
+        assert.equal(!!await lstat(store).catch(() => null), change !== "missing" && (reported || change === "unreadable" || change === "a file"));
         assert.deepEqual(archived, !reported && change.startsWith("edited") ? ["my edit"] : []);
         if (change === "linked elsewhere") assert.equal(await readFile(join(root, "mine/notes.txt"), "utf8"), "private");
       });
