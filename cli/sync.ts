@@ -434,7 +434,7 @@ async function install(
     Promise<{ files: SkillFile[]; hashes: Record<string, string> }>
   >,
   archive?: RecoveryArchive,
-  keepObsolete = false,
+  { sharedVerified = false, keepObsolete = false } = {},
 ): Promise<{
   entry?: LedgerEntry;
   release?: boolean;
@@ -571,8 +571,9 @@ async function install(
       }
     }
     if (oldChanged || destinationInfo) {
-      // An edited old folder is what needs review when the new one holds Equip's own link.
-      const occupied = !!destinationInfo && !(oldChanged && await pointsTo(destination, canonical.path));
+      // An edited old folder is what needs review when the new one holds Equip's own installation.
+      const occupied = !!destinationInfo &&
+        !(oldChanged && (sharedVerified || await pointsTo(destination, canonical.path)));
       const conflictPath = occupied ? destination : obsoletePath;
       const localFiles = occupied
         ? destinationSnapshot.files
@@ -1063,6 +1064,9 @@ export async function synchronize(
       for (const user of new Set(users)) if (await directoryEntry(user) === location) return true;
       return false;
     };
+    const excludedLocations = new Map<string, LedgerEntry>();
+    for (const entry of Object.values(ledger.installs))
+      if (excludedDestination(desired, entry)) excludedLocations.set(await directoryEntry(entry.path), entry);
     for (const target of targets) {
       if (excludedDestination(desired, target)) continue;
       for (const skill of desired.skills.filter(
@@ -1070,8 +1074,8 @@ export async function synchronize(
       )) {
         const destination = join(target.path, skill.name);
         const key = keyFor(skill, target);
-        const retained = Object.values(ledger.installs).find(entry => entry.skillId === skill.id &&
-          entry.path === destination && excludedDestination(desired, entry));
+        const retained = excludedLocations.size
+          ? excludedLocations.get(await directoryEntry(destination)) : undefined;
         if (retained) {
           receipts.push({ skillId: skill.id, agent: target.id, profile: target.profile,
             project: target.project, revision: ledger.installs[key]?.revision ?? "", status: "failed",
@@ -1114,13 +1118,24 @@ export async function synchronize(
           // Agents whose separate folders became one shared folder, or that share one
           // copied or formerly excluded installation: once a sibling's installation is
           // verified there, the others adopt it and give up only their own unedited one.
-          const joins = !!shared && !!previous && (previous.path !== destination || !!previous.copied || !!previous.retainedFromCanonical) &&
-            shared.revision === skill.revision && !(await canonical).conflict &&
-            await untouched(shared, await canonical) &&
+          const action = desired.resolutions[key] ?? desired.resolutions[`${skill.id}:${target.id}`];
+          const sharedVerified = !!shared && shared.revision === skill.revision &&
+            !(await canonical).conflict && await untouched(shared, await canonical);
+          let joins = sharedVerified && !!previous &&
+            (previous.path !== destination || !!previous.copied || !!previous.retainedFromCanonical) &&
             (previous.path === destination || await untouched(previous, await canonical));
+          const keepObsolete = !!previous && previous.path !== destination && await usedByAnother(previous.path, key, skill);
+          let supersededFiles = previous?.files;
+          // Replacing an edited folder archives it, then adopts the shared installation.
+          if (sharedVerified && !joins && previous && !previous.observed && previous.path !== destination &&
+              action === "replace" && (await lstat(previous.path).catch(() => null))?.isDirectory()) {
+            const edited = await snapshot(previous.path);
+            if (!keepObsolete) await archiveChanged(archive, skill.id, edited, previous.path);
+            supersededFiles = edited.hashes;
+            joins = true;
+          }
           const superseded = joins && previous.path !== destination &&
             await directoryEntry(previous.path) !== await directoryEntry(destination) ? previous.path : undefined;
-          const keepObsolete = !!previous && previous.path !== destination && await usedByAnother(previous.path, key, skill);
           // Agents can share one skill root. When a sibling already owns the
           // renamed folder and this agent's old folder is gone (the sibling
           // moved it), adopt the sibling's installation instead of reporting
@@ -1134,13 +1149,12 @@ export async function synchronize(
             skill,
             target,
             sharedPrevious,
-            desired.resolutions[key] ??
-            desired.resolutions[`${skill.id}:${target.id}`],
+            action,
             home,
             await canonical,
             canonicalSnapshots,
             archive,
-            keepObsolete,
+            { sharedVerified, keepObsolete },
           );
           if (result.release) {
             delete next.installs[key];
@@ -1160,7 +1174,7 @@ export async function synchronize(
               renamedCanonicals.set(previous.canonicalPath,
                 [...(renamedCanonicals.get(previous.canonicalPath) ?? []), previous.files]);
             const obsolete = superseded && synchronized && !keepObsolete
-              ? { obsoletePath: superseded, obsoleteFiles: previous!.files, skillId: skill.id }
+              ? { obsoletePath: superseded, obsoleteFiles: supersededFiles, skillId: skill.id }
               : { obsoletePath: result.obsoletePath, obsoleteFiles: result.obsoleteFiles, skillId: skill.id };
             // Journaled first, so that a pass stopped right after the ledger is saved
             // still removes the old installation.

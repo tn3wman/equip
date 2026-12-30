@@ -1697,6 +1697,45 @@ test("an edit made while an old copy waits to be removed is archived", { skip: p
   assert.equal(await lstat(copy).catch(() => null), null);
 });
 
+test("an edited copy that moves into a shared folder can be reviewed, imported and replaced", async t => {
+  for (const installed of ["link", "copy"] as const) for (const action of ["import", "replace"] as const) {
+    const root = await mkdtemp(join(tmpdir(), "equip-join-resolve-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = join(root, "state"), shared = { id: "codex", path: join(root, "agents") }, old = { id: "opencode", path: join(root, "opencode") };
+    const copy = join(old.path, "demo"), after = [shared, { ...old, path: shared.path }];
+    await synchronize(desired([skill("one")]), [shared, old], home);
+    await asCopies(home, "opencode", ...(installed === "copy" ? ["codex"] : []));
+    await writeFile(join(copy, "SKILL.md"), "my edit");
+    const conflict = (await synchronize({ ...desired([skill("one")]), generation: 2 }, after, home))[1];
+    assert.deepEqual([conflict.status, conflict.path, conflict.localFiles?.[0].content], ["conflicted", copy, "my edit"]);
+    const archived: Array<{ path?: string; content?: string }> = [];
+    const resolved = (await synchronizeRaw({ ...desired([skill("one")]), generation: 3, resolutions: { "s1:opencode": action } }, after, home,
+      async ({ path, files }) => { archived.push({ path, content: files.find(file => file.path === "SKILL.md")?.content }); }))[1];
+    if (action === "import") {
+      assert.deepEqual([resolved.path, resolved.localFiles?.[0].content], [copy, "my edit"]);
+      assert.equal(await readFile(join(copy, "SKILL.md"), "utf8"), "my edit");
+    } else {
+      assert.equal(resolved.status, "synchronized", JSON.stringify(resolved));
+      assert.deepEqual(archived, [{ path: copy, content: "my edit" }]);
+      assert.equal(await lstat(copy).catch(() => null), null);
+    }
+    assert.equal(await readFile(join(shared.path, "demo/SKILL.md"), "utf8"), "one");
+  }
+});
+
+test("an agent that reaches an excluded agent's folder through a link does not update it", { skip: process.platform === "win32" }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "equip-excluded-linked-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, "state"), path = join(root, "agents"), linked = join(root, "linked");
+  await mkdir(path);
+  await symlink(path, linked);
+  const agents = [{ id: "codex", path }, { id: "opencode", path: linked }];
+  await synchronize(desired([skill("one")]), agents, home);
+  const receipts = await synchronize({ ...desired([skill("two", "r2")]), generation: 2, excludedAgents: [{ agent: "codex" }] }, agents, home);
+  assert.match(receipts[0].message ?? "", /shared with codex, which is excluded/);
+  assert.equal(await readFile(join(path, "demo/SKILL.md"), "utf8"), "one");
+});
+
 test("an agent leaving a folder keeps the copy another agent reaches through a new link", { skip: process.platform === "win32" }, async t => {
   const root = await mkdtemp(join(tmpdir(), "equip-join-linked-"));
   t.after(() => rm(root, { recursive: true, force: true }));
