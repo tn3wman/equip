@@ -33,7 +33,7 @@ import { discoverInstructionLocations, supportedInstructionLocations, synchroniz
 import { acquireLock, renameReplacing, whenFree } from "./atomic.ts";
 import { receiptFailureSummary } from "./receipt-summary.ts";
 import { busy, historyCommand, noteCommand } from "./history.ts";
-import { chooseClaudeRepository, claudePluginStatus, claudeRepository, publishClaudePlugin, requirePrivate, stopClaudePlugin } from "./claude.ts";
+import { claudePluginStatus, claudeRepository, firstPublish, publishClaudePlugin, requirePrivate, stopClaudePlugin } from "./claude.ts";
 
 const exec = promisify(execFile);
 const run = (file: string, commandArgs: string[]) => exec(file, commandArgs);
@@ -322,10 +322,11 @@ async function maybeUpdate(s: State) {
 }
 /** Names of skills and IDs of instructions whose edits the latest synchronization could not publish. */
 let unpublished: string[] = [];
-async function runSync(s: State, first?: () => Promise<void>) {
+type PublishClaude = (desired: DesiredState) => Promise<string | undefined>;
+async function runSync(s: State, publishClaude?: PublishClaude) {
   await mkdir(equipHome,{recursive:true});
   const release = acquireLock(join(equipHome,'worker-sync.lock.sqlite'),busy);
-  try {await first?.(); return await applyState(s);}
+  try {return await applyState(s, publishClaude);}
   finally {release();}
 }
 function reportSync(receipts: Receipt[], failures: string[]) {
@@ -333,7 +334,7 @@ function reportSync(receipts: Receipt[], failures: string[]) {
   console.log(`${receipts.filter(receipt => receipt.status === "synchronized").length} installation(s) synchronized.`);
   for (const failure of failures) console.log(failure);
 }
-async function applyState(s: State) {
+async function applyState(s: State, publishClaude: PublishClaude = desired => publishClaudePlugin(equipHome, s.deviceId, desired)) {
   if (!s.token) throw new Error("Not connected. Run equip connect.");
   const configuredTargets = retainedConfiguredTargets(
     s.autoDetect,
@@ -506,7 +507,7 @@ async function applyState(s: State) {
   const migration = await consolidate(equipHome,agentHome ?? homedir(),desired,archive);
   if (command === "tidy") console.log(JSON.stringify(migration,null,2));
   const failures = receiptFailureSummary(desired, receipts);
-  const claudeFailure = await publishClaudePlugin(equipHome, s.deviceId, desired);
+  const claudeFailure = await publishClaude(desired);
   reportSync(receipts, claudeFailure ? [...failures, claudeFailure] : failures);
   if (receipts.every((receipt) => receipt.status === "synchronized"))
     s.lastSync = new Date().toISOString();
@@ -748,20 +749,15 @@ async function main() {
     const s = await state();
     if (!s.token) throw new Error("Connect this computer first: equip connect");
     const repository = claudeRepository(args[1]);
+    const first = await firstPublish(equipHome, repository);
     await requirePrivate(repository);
-    let undo: (() => Promise<void>) | undefined, commit: string | undefined;
-    try {
-      // A pass already under way may have read the earlier choice.
-      await whenFree(busy, () => runSync(s, async () => {
-        undo = await chooseClaudeRepository(equipHome, { repository, deviceId: s.deviceId });
-      }));
-      const result = await claudePluginStatus(equipHome);
-      if (result.error || !result.commit) throw new Error(result.error ?? "Nothing was published. Run equip sync to see why.");
-      commit = result.commit;
-    } catch (error) {
-      await undo?.();
-      throw error;
-    }
+    let failure: string | undefined = "Nothing was published. Run equip sync to see why.";
+    await whenFree(busy, () => runSync(s, async desired => {
+      failure = await publishClaudePlugin(equipHome, s.deviceId, desired, { first });
+      return undefined; // Reported below. It isn't a fault of this computer's sync.
+    }));
+    const { commit, ...now } = await claudePluginStatus(equipHome);
+    if (failure || now.repository !== repository || !commit) throw new Error(failure ?? "Publishing was stopped.");
     console.log(`Published ${repository} at ${commit.slice(0, 7)}. This computer updates it after every skill change.
 Set it up once in your Claude account: https://claude.ai/customize/plugins, Add > Add marketplace, choose ${repository}, then add the equip plugin.`);
     return;

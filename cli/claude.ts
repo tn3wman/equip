@@ -14,11 +14,19 @@ const pluginPath = `plugins/${plugin}`;
 const pluginManifestPath = `${pluginPath}/.claude-plugin/plugin.json`;
 const owner = { name: "Equip" };
 
-/** The owner's choice. Only the command writes it, so a pass that is still pushing can't undo a stop. */
+/** The owner's choice, or a record that they stopped. Sync passes only read it, so one that is still pushing can't undo a stop. */
 interface Choice {
-  repository: string;
+  repository?: string;
   /** A computer connected again, perhaps to another account, must be asked again. */
   deviceId?: string;
+  /** Makes every stop a change, so a publish that was already waiting notices it. */
+  stopped?: string;
+}
+/** A repository chosen by the command but not saved until its first publish succeeds. */
+export interface FirstPublish {
+  repository: string;
+  /** The saved choice when the command started. */
+  seen: string | undefined;
 }
 /** What the last pass did. Only a sync pass writes it. */
 interface Result {
@@ -48,14 +56,13 @@ const github: GitHub = {
 
 const choicePath = (home: string) => join(home, "claude-plugin.json");
 const resultPath = (home: string) => join(home, "claude-plugin-result.json");
-async function read<T>(path: string): Promise<T | undefined> {
-  const saved = await readFile(path, "utf8").catch(error => {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  return saved === undefined ? undefined : JSON.parse(saved);
-}
-async function replace(path: string, data: string | Buffer) {
+const text = (path: string) => readFile(path, "utf8").catch(error => {
+  if (error.code === "ENOENT") return undefined;
+  throw error;
+});
+const parse = <T>(saved: string | undefined): T | undefined => saved === undefined ? undefined : JSON.parse(saved);
+const lastResult = (home: string) => text(resultPath(home)).then(parse<Result>).catch(() => undefined);
+async function replace(path: string, data: string) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, data, { mode: 0o600 });
@@ -68,31 +75,17 @@ async function replace(path: string, data: string | Buffer) {
 const save = (path: string, value: Choice | Result) => replace(path, json(value));
 const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 
-/** Returns a way back to the earlier choice, for when the first publish fails. */
-export async function chooseClaudeRepository(home: string, choice: Choice) {
-  await mkdir(home, { recursive: true });
-  const files = [choicePath(home), resultPath(home)];
-  const before = await Promise.all(files.map(path => readFile(path).catch(() => undefined)));
-  await rm(resultPath(home), { force: true });
-  await save(choicePath(home), choice);
-  return async () => {
-    if (!await stillChosen(home, choice)) return;
-    for (const [index, path] of files.entries())
-      if (before[index]) await replace(path, before[index]);
-      else await rm(path, { force: true });
-  };
-}
-async function stillChosen(home: string, choice: Choice) {
-  const now = await read<Choice>(choicePath(home));
-  return now?.repository === choice.repository && now.deviceId === choice.deviceId;
+export async function firstPublish(home: string, repository: string): Promise<FirstPublish> {
+  return { repository, seen: await text(choicePath(home)) };
 }
 export async function stopClaudePlugin(home: string) {
-  await rm(choicePath(home), { force: true });
+  await mkdir(home, { recursive: true });
+  await save(choicePath(home), { stopped: randomUUID() });
 }
 export async function claudePluginStatus(home: string) {
-  const choice = await read<Choice>(choicePath(home));
-  if (!choice) return { repository: null };
-  const result = await read<Result>(resultPath(home)).catch(() => undefined);
+  const choice = parse<Choice>(await text(choicePath(home)));
+  if (!choice?.repository) return { repository: null };
+  const result = await lastResult(home);
   const { commit, publishedAt, error } = result?.repository === choice.repository ? result : {} as Partial<Result>;
   return { repository: choice.repository, commit, publishedAt, error };
 }
@@ -117,12 +110,14 @@ export async function requirePrivate(repository: string, from: GitHub = github) 
  * Keeps the plugin in step with the enabled skills. Contacts GitHub only when they changed.
  * Never throws: it returns what went wrong, and a later pass tries again.
  */
-export async function publishClaudePlugin(home: string, deviceId: string | undefined, desired: DesiredState, from: GitHub = github): Promise<string | undefined> {
+export async function publishClaudePlugin(home: string, deviceId: string | undefined, desired: DesiredState, { first, from = github }: { first?: FirstPublish; from?: GitHub } = {}): Promise<string | undefined> {
   try {
-    const choice = await read<Choice>(choicePath(home));
-    if (!choice) return;
+    const seen = first ? first.seen : await text(choicePath(home));
+    const choice = first ? { repository: first.repository, deviceId } : parse<Choice>(seen);
+    if (!choice?.repository) return;
     const { repository } = choice;
-    const saved = await read<Result>(resultPath(home)).catch(() => undefined);
+    const wanted = async () => await text(choicePath(home)) === seen;
+    const saved = first ? undefined : await lastResult(home);
     const last = saved?.repository === repository ? saved : { repository };
     try {
       if (choice.deviceId !== deviceId)
@@ -137,13 +132,14 @@ export async function publishClaudePlugin(home: string, deviceId: string | undef
       if (repeated) throw new Error(`two enabled skills are named ${repeated.name}. Disable one of them.`);
       for (const skill of skills) for (const file of skill.files) requireSafePath(skill.name, file.path);
       await requirePrivate(repository, from);
-      const commit = await push(from.remote(repository), repository, skills, () => stillChosen(home, choice));
-      if (!commit) return;
+      const commit = await push(from.remote(repository), repository, skills, wanted);
+      if (!commit || !await wanted()) return;
+      if (first) await save(choicePath(home), choice);
       await save(resultPath(home), { repository, fingerprint, commit, publishedAt: new Date().toISOString() });
     } catch (error) {
       // Stopped or changed meanwhile, so there is nothing left to put right.
-      if (!await stillChosen(home, choice)) return;
-      await save(resultPath(home), { ...last, error: message(error), failedAt: Date.now() });
+      if (!await wanted()) return;
+      if (!first) await save(resultPath(home), { ...last, error: message(error), failedAt: Date.now() });
       throw error;
     }
   } catch (error) {
@@ -161,11 +157,12 @@ function requireSafePath(name: string, path: string) {
 /** Builds the commit straight from the published bytes: no checkout, so this computer's Git setup can't filter, sign or add to it. */
 async function push(remote: string, repository: string, skills: Skill[], wanted: () => Promise<boolean>) {
   const work = await mkdtemp(join(tmpdir(), "equip-claude-"));
+  // Some computers let Git use a bare repository only when it is named, hence --git-dir below.
   // A sync started from a Git hook inherits variables that point at that repository.
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
   for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"]) delete env[name];
   const git = (args: string[], input?: Buffer) => new Promise<string>((done, fail) => {
-    const child = execFile("git", args, { cwd: work, env, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", ["--git-dir", work, ...args], { cwd: work, env, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (!error) return done(stdout.trim());
       fail(new Error((error as NodeJS.ErrnoException).code === "ENOENT" ? "Git is not installed on this computer."
         : `git ${args[0]} failed for ${repository}: ${stderr.trim() || error.message}`));
@@ -227,8 +224,8 @@ async function requireRoom(git: (args: string[]) => Promise<string>, commit: str
     if (entries.has(folder) && entries.get(folder) !== "tree") throw taken(folder);
   const written = async (path: string) => {
     if (entries.get(path) !== "blob") return;
-    const text = await git(["cat-file", "blob", `${commit}:${path}`]);
-    try { return JSON.parse(text); } catch { /* Equip didn't write it. */ }
+    const content = await git(["cat-file", "blob", `${commit}:${path}`]);
+    try { return JSON.parse(content); } catch { /* Equip didn't write it. */ }
   };
   if (entries.has(manifestPath)) {
     const found = await written(manifestPath);

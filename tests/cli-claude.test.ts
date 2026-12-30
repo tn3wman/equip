@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { chooseClaudeRepository, claudePluginStatus, claudeRepository, isGitHubAddress, publishClaudePlugin, stopClaudePlugin, type GitHub } from "../cli/claude.ts";
+import { claudePluginStatus, claudeRepository, firstPublish, isGitHubAddress, publishClaudePlugin, stopClaudePlugin, type GitHub } from "../cli/claude.ts";
 import type { DesiredState, SkillFile } from "../shared/types.ts";
 
 const repository = "owner/skills", deviceId = "device-1";
@@ -31,10 +31,18 @@ async function setup(t: TestContext, branch = "main") {
   bare(remote);
   const visits = { count: 0, status: 404 };
   const from: GitHub = { anonymousStatus: async () => { visits.count++; return visits.status; }, remote: () => remote };
-  await chooseClaudeRepository(home, { repository, deviceId });
+  /** A repository published to before, with nothing recorded about it. */
+  const choose = async () => {
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "claude-plugin.json"), JSON.stringify({ repository, deviceId }));
+    await rm(join(home, "claude-plugin-result.json"), { force: true });
+  };
+  await choose();
   return {
-    root, home, remote, config, visits, from, bare, commits,
-    publish: (state: DesiredState, device = deviceId) => publishClaudePlugin(home, device, state, from),
+    root, home, remote, config, visits, from, bare, commits, choose,
+    publish: (state: DesiredState, device = deviceId) => publishClaudePlugin(home, device, state, { from }),
+    first: async (state: DesiredState, options: { device?: string; repo?: string; from?: GitHub } = {}) =>
+      publishClaudePlugin(home, options.device ?? deviceId, state, { first: await firstPublish(home, options.repo ?? repository), from: options.from ?? from }),
     files: () => git("-C", remote, "ls-tree", "-r", "--name-only", branch).split("\n"),
     show: (path: string) => git("-C", remote, "show", `${branch}:${path}`),
     blob: (path: string) => bytes("-C", remote, "cat-file", "blob", `${branch}:${path}`),
@@ -100,7 +108,7 @@ test("nothing is pushed unless GitHub confirms strangers can't see the repositor
     assert.match(await f.publish(state) ?? "", reason);
     assert.match((await claudePluginStatus(f.home)).error ?? "", reason);
     assert.equal(f.commits(), 0);
-    await chooseClaudeRepository(f.home, { repository, deviceId });
+    await f.choose();
   }
   f.visits.status = 404;
   assert.equal(await f.publish(state), undefined);
@@ -172,8 +180,8 @@ test("Git settings can't send the push to another repository", async t => {
     `${elsewhere}insteadOf = ${slashes(f.remote)}\n${here}pushInsteadOf = ${slashes(f.remote)}\n`,
   ]) {
     await writeFile(f.config, config);
-    await chooseClaudeRepository(f.home, { repository, deviceId });
-    assert.match(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), from) ?? "", /to another address/, config);
+    await f.choose();
+    assert.match(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), { from }) ?? "", /to another address/, config);
     assert.equal(f.commits(other), 0);
     assert.equal(f.commits(), 0);
   }
@@ -194,7 +202,7 @@ test("a computer connected again publishes nothing until it is asked again", asy
     assert.match((await claudePluginStatus(f.home)).error ?? "", /was connected again/);
   }
   assert.equal(f.commits(), 1);
-  await chooseClaudeRepository(f.home, { repository, deviceId: "device-2" });
+  assert.equal(await f.first(desired(skill("alpha", "2")), { device: "device-2" }), undefined);
   assert.equal(await f.publish(desired(skill("alpha", "2")), "device-2"), undefined);
   assert.equal(f.commits(), 2);
 });
@@ -206,11 +214,11 @@ const unsafe: Array<[string, string]> = [
 test("a file that would leave its skill's folder, or that Git reserves, is named and nothing is pushed", async t => {
   const f = await setup(t);
   for (const [name, path] of unsafe) {
-    await chooseClaudeRepository(f.home, { repository, deviceId });
+    await f.choose();
     assert.match(await f.publish(desired({ name, revision: "1", files: [{ path, content: "x" }] }, skill("beta", "1"))) ?? "", /has a file that can't be published/, `${name} ${path}`);
   }
   assert.equal(f.commits(), 0);
-  await chooseClaudeRepository(f.home, { repository, deviceId });
+  await f.choose();
   assert.equal(await f.publish(desired(skill("alpha", "1", [{ path: ".github/..notes/.gitignore", content: "x" }]))), undefined);
   assert.ok(f.files().includes("plugins/equip/skills/alpha/.github/..notes/.gitignore"));
 });
@@ -231,26 +239,48 @@ test("a failure waits before asking GitHub again, and choosing the repository re
   f.visits.status = 403;
   assert.match(await f.publish(desired(skill("alpha", "2"))) ?? "", /could not confirm/);
   f.visits.status = 404;
-  await chooseClaudeRepository(f.home, { repository, deviceId });
-  assert.equal(await f.publish(desired(skill("alpha", "2"))), undefined);
+  assert.equal(await f.first(desired(skill("alpha", "2"))), undefined);
+  assert.equal((await claudePluginStatus(f.home)).error, undefined);
 });
 
-test("a failed first publish can go back to the earlier choice, but not past a stop", async t => {
+test("a repository replaces the working one only once its first publish has succeeded", async t => {
   const f = await setup(t);
   await f.publish(desired(skill("alpha", "1")));
   const before = await claudePluginStatus(f.home);
   assert.ok(before.commit);
-  const undo = await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId });
-  await undo();
+  const looking: GitHub = { ...f.from, anonymousStatus: async () => {
+    // What an interruption here would leave behind.
+    assert.deepEqual(await claudePluginStatus(f.home), before);
+    return 404;
+  }, remote: () => join(f.root, "absent.git") };
+  assert.match(await f.first(desired(skill("alpha", "1")), { repo: "owner/typo", from: looking }) ?? "", /git ls-remote failed for owner\/typo/);
   assert.deepEqual(await claudePluginStatus(f.home), before);
 
-  const late = await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId });
-  await stopClaudePlugin(f.home);
-  await late();
-  assert.equal((await claudePluginStatus(f.home)).repository, null);
+  assert.equal(await f.first(desired(skill("alpha", "1")), { repo: "owner/other" }), undefined);
+  const after = await claudePluginStatus(f.home);
+  assert.deepEqual([after.repository, after.commit], ["owner/other", before.commit]);
+});
 
-  await (await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId }))();
-  assert.equal((await claudePluginStatus(f.home)).repository, null);
+test("a stop cancels a first publish that was still waiting, whether or not one was set up", async t => {
+  const f = await setup(t);
+  for (let round = 0; round < 2; round++) {
+    const first = await firstPublish(f.home, repository);
+    await stopClaudePlugin(f.home);
+    assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), { first, from: f.from }), undefined);
+    assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
+    assert.equal(f.commits(), 0);
+  }
+  assert.equal(await f.first(desired(skill("alpha", "1"))), undefined);
+  assert.equal((await claudePluginStatus(f.home)).repository, repository);
+});
+
+test("Git that uses a bare repository only when it is named still publishes", async t => {
+  const f = await setup(t);
+  await writeFile(f.config, "[safe]\n\tbareRepository = explicit\n");
+  assert.equal(await f.publish(desired(skill("alpha", "1"))), undefined);
+  assert.equal(await f.publish(desired(skill("alpha", "2"))), undefined);
+  await writeFile(f.config, "");
+  assert.equal(f.commits(), 2);
 });
 
 test("two skills with one name are refused instead of mixed", async t => {
@@ -272,8 +302,7 @@ test("choosing the repository again adds no commit when it is already current", 
   const state = desired(skill("alpha", "1"));
   await f.publish(state);
   const { commit } = await claudePluginStatus(f.home);
-  await chooseClaudeRepository(f.home, { repository, deviceId });
-  assert.equal(await f.publish(state), undefined);
+  assert.equal(await f.first(state), undefined);
   assert.equal(f.commits(), 1);
   assert.equal((await claudePluginStatus(f.home)).commit, commit);
 });
@@ -282,17 +311,17 @@ test("stopping during a push stays stopped, and a failed push is tried again", a
   const f = await setup(t);
   const state = desired(skill("alpha", "1"));
   const broken = { ...f.from, remote: () => join(f.root, "absent.git") };
-  assert.match(await publishClaudePlugin(f.home, deviceId, state, broken) ?? "", /git ls-remote failed for owner\/skills/);
-  await chooseClaudeRepository(f.home, { repository, deviceId });
+  assert.match(await publishClaudePlugin(f.home, deviceId, state, { from: broken }) ?? "", /git ls-remote failed for owner\/skills/);
+  await f.choose();
   assert.equal(await f.publish(state), undefined);
   assert.equal(f.commits(), 1);
 
   const stopping = { ...f.from, anonymousStatus: async () => { await stopClaudePlugin(f.home); return 404; } };
-  assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), stopping), undefined);
+  assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { from: stopping }), undefined);
   assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
   assert.equal(f.commits(), 1);
-  await chooseClaudeRepository(f.home, { repository, deviceId });
-  assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { ...stopping, remote: broken.remote }), undefined);
+  await f.choose();
+  assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { from: { ...stopping, remote: broken.remote } }), undefined);
   assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
   const commits = f.commits();
   assert.equal(await f.publish(desired(skill("alpha", "3"))), undefined);
