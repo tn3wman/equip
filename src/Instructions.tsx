@@ -65,6 +65,17 @@ export default function InstructionsPage({ workspace, refresh, notify }: Props) 
   const unavailable = useMemo(() => workspace.devices.flatMap((device) =>
     (device.instructionUnavailable ?? []).map((item) => ({ device, ...item }))), [workspace.devices]);
   const workspaceDocument = selectedId ? documents.find((item) => item.id === selectedId) : undefined;
+  // Another computer or tab can publish while this document is open. Its history updates; the open draft stays as it is.
+  const unloadedVersion = document && document.id === selectedId
+    ? workspaceDocument?.versions.find((version) => !document.versions.some((item) => item.id === version.id))?.id : undefined;
+  useEffect(() => {
+    if (!selectedId || !unloadedVersion) return;
+    let cancelled = false;
+    void api<FullInstruction>(`/instructions/${selectedId}`).then((result) => {
+      if (!cancelled) setDocument((current) => current?.id === result.id ? { ...current, versions: result.versions } : current);
+    }).catch((cause) => { if (!cancelled) setError((cause as Error).message); });
+    return () => { cancelled = true; };
+  }, [selectedId, unloadedVersion]);
   const deployment = workspaceDocument ? instructionDeployment(workspaceDocument, workspace.devices) : undefined;
   const dirty = Boolean(document && (title !== document.title || content !== (document.draft ?? document.files)[0]?.content));
 

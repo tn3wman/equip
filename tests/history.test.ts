@@ -121,6 +121,14 @@ test("a computer records why it changed a skill or instructions, and every compu
     await writeFile(join(writer.home, "skills/fresh/SKILL.md"), source.replace("name: noted", "name: fresh"));
     const fresh = await cli(writer.home, ["note", "fresh", "First publication"]);
     assert.equal(fresh.code, 0, fresh.output);
+    // An edit that can't be published leaves the published revision's reason alone.
+    const freshPath = join(writer.home, "skills/fresh/SKILL.md"), freshSource = await readFile(freshPath, "utf8");
+    await writeFile(freshPath, freshSource.replace("description: History fixture", "description:"));
+    const invalid = await cli(writer.home, ["note", "fresh", "Describes an unpublished edit"]);
+    assert.equal(invalid.code, 1, invalid.output);
+    assert.match(invalid.output, /could not publish.*valid name and description/s);
+    assert.match((await cli(writer.home, ["history", "fresh"])).output, /First publication/);
+    await writeFile(freshPath, freshSource);
     if (process.platform !== "win32") {
       await chmod(rules, 0o755);
       const executable = await cli(writer.home, ["note", "AGENTS.md", "Executable"]);
