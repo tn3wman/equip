@@ -358,6 +358,12 @@ async function prepareCanonical(
   const path = join(home, "skills", skill.name);
   const hashes = desiredHashes(skill.files);
   const info = await lstat(path).catch(() => null);
+  const following = unchecked.find(({ entry }) => basename(entry.canonicalPath!) === skill.name);
+  const refuseWhileFollowed = () => {
+    if (following)
+      throw new Error(`Not updated: ${following.entry.agent} is excluded from sync on this computer, and its installed copy could not be checked: ${
+        following.error instanceof Error ? following.error.message : String(following.error)}`);
+  };
   if (info?.isSymbolicLink())
     return {
       path,
@@ -386,14 +392,11 @@ async function prepareCanonical(
           message: "Canonical skill changed locally and was preserved",
         },
       };
-    const following = unchecked.find(({ entry }) => basename(entry.canonicalPath!) === skill.name);
-    if (following)
-      throw new Error(`Not updated: ${following.entry.agent} is excluded from sync on this computer, and its folder could not be checked: ${
-        following.error instanceof Error ? following.error.message : String(following.error)}`);
+    refuseWhileFollowed();
     const locallyChanged = !baselines.some((baseline) => !differs(current.hashes, baseline));
     if (locallyChanged && (replace || entries.some((entry) => entry.canonicalPath === path && !entry.observed)))
       await archiveChanged(archive, skill.id, current, path);
-  }
+  } else if (following?.entry.revision !== skill.revision) refuseWhileFollowed();
   const stage = `${path}.equip-stage-${randomUUID()}`;
   const oldPath = `${path}.equip-old-${randomUUID()}`;
   const transactionId = randomUUID();
@@ -1040,12 +1043,19 @@ export async function synchronize(
     const unchecked: Unchecked[] = [];
     for (const [key, entry] of Object.entries(ledger.installs)) {
       if (!excludedDestination(desired, entry) || !entry.canonicalPath || entry.copied || entry.retainedFromCanonical) continue;
-      try { if (!await pointsTo(entry.path, entry.canonicalPath)) continue; }
-      catch (error) {
+      // The home may have been reached by another path when this was recorded.
+      let source = entry.canonicalPath;
+      try {
+        if (!await pointsTo(entry.path, source)) {
+          source = join(home,"skills",basename(source));
+          if (entry.observed || !await pointsTo(entry.path, source)) continue;
+        }
+        if (!await present(source)) throw new Error("its stored files are missing");
+      } catch (error) {
         if (!entry.observed) unchecked.push({ entry, error });
         continue;
       }
-      const current = await snapshot(entry.canonicalPath);
+      const current = await snapshot(source);
       let retained = join(home,"retained","skills",entry.skillId,portableFilesRevision(current.files));
       // Another agent's retained copy can hold that agent's own edits.
       if (await present(retained) && differs((await snapshot(retained)).hashes,current.hashes)) retained += `.${randomUUID()}`;
@@ -1053,9 +1063,9 @@ export async function synchronize(
         const retainedStage = `${retained}.equip-stage-${randomUUID()}`;
         await mkdir(dirname(retained),{recursive:true});
         try {
-          await cp(entry.canonicalPath,retainedStage,{recursive:true,preserveTimestamps:true});
+          await cp(source,retainedStage,{recursive:true,preserveTimestamps:true});
           if (differs((await snapshot(retainedStage)).hashes,current.hashes) ||
-              differs((await snapshot(entry.canonicalPath)).hashes,current.hashes))
+              differs((await snapshot(source)).hashes,current.hashes))
             throw new Error("Local files changed while excluding this destination; they were preserved");
           await rename(retainedStage,retained);
         } finally { await rm(retainedStage,{recursive:true,force:true}); }
@@ -1075,7 +1085,7 @@ export async function synchronize(
       for (const [otherKey,other] of Object.entries(ledger.installs)) {
         if (otherKey !== key && (other.skillId !== entry.skillId || await directoryEntry(other.path) !== location || other.canonicalPath !== entry.canonicalPath ||
             other.copied || other.observed)) continue;
-        ledger.installs[otherKey] = {...other,canonicalPath:retained,retainedFromCanonical:entry.canonicalPath,transactionId,copied:undefined};
+        ledger.installs[otherKey] = {...other,canonicalPath:retained,retainedFromCanonical:source,transactionId,copied:undefined};
         next.installs[otherKey] = ledger.installs[otherKey];
       }
       await saveJsonAtomic(join(home,"ledger.json"),next);
@@ -1467,8 +1477,8 @@ export async function synchronize(
     await saveJsonAtomic(join(home, "ledger.json"), next);
     // Different spellings can refer to the same store (e.g. /var and
     // /private/var on macOS). Protect the physical source of observed links,
-    // and keep a folder whenever a failed lookup leaves that in doubt.
-    const locate = (path: string) => realpath(path).catch(ifAbsent(resolve(path))).catch(() => undefined);
+    // and keep a folder whenever a recorded path that no longer resolves could mean it.
+    const locate = (path: string) => realpath(path).catch(() => undefined);
     const used = new Set<string>(), unlocated = new Set<string>();
     for (const path of new Set([...protectedCanonicals, ...Object.values(next.installs).map((entry) => entry.canonicalPath)])) {
       if (!path) continue;

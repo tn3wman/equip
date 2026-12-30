@@ -1811,6 +1811,40 @@ test("re-including an agent whose retained copy cannot be read fails without sto
   assert.equal(await readFile(join(moved[0].path, "demo/SKILL.md"), "utf8"), "one");
 });
 
+test("an excluded agent keeps its revision when Equip's own folders were moved or deleted", async t => {
+  const setup = async (t: import("node:test").TestContext, first = 0) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "equip-excluded-moved-")));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const real = join(root, "real-state"), linked = join(root, "state");
+    await mkdir(real);
+    await symlink(real, linked, "junction");
+    const agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+    await synchronize(desired([skill("one")]), agents.slice(first), linked);
+    const pass = async (skills: Skill[], generation: number) =>
+      (await synchronize({ ...desired(skills), generation, excludedAgents: [{ agent: "opencode" }] }, agents, real)).map(receipt => receipt.status);
+    return { real, linked, agents, pass, read: (index: number) => readFile(join(agents[index].path, "demo/SKILL.md"), "utf8") };
+  };
+  await t.test("home alias removed, then updated and removed", { skip: process.platform === "win32" }, async t => {
+    const { linked, pass, read } = await setup(t, 1);
+    await rm(linked);
+    assert.deepEqual(await pass([skill("two", "r2")], 2), ["synchronized"]);
+    assert.deepEqual([await read(0), await read(1)], ["two", "one"]);
+    await pass([], 3);
+    assert.equal(await read(1), "one");
+  });
+  for (const access of ["readable", "denied"] as const) await t.test(`store deleted, agent folder ${access}`, { skip: access === "denied" && !permissionsApply }, async t => {
+    const { real, agents, pass, read } = await setup(t);
+    await rm(join(real, "skills/demo"), { recursive: true });
+    const update = () => pass([skill("two", "r2")], 2);
+    assert.deepEqual(await (access === "denied" ? denied(agents[1].path, update) : update()), ["failed"]);
+    assert.ok(!existsSync(join(real, "skills/demo")));
+    // Putting the same revision back restores both, and later updates leave the excluded one alone.
+    assert.deepEqual(await pass([skill("one")], 3), ["synchronized"]);
+    assert.deepEqual(await pass([skill("two", "r2")], 4), ["synchronized"]);
+    assert.deepEqual([await read(0), await read(1)], ["two", "one"]);
+  });
+});
+
 test("a failed pass has finished writing the store before it returns", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-finished-")));
   t.after(() => rm(root, { recursive: true, force: true }));
