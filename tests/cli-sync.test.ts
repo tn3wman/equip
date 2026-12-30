@@ -1844,6 +1844,35 @@ test("an excluded agent keeps its revision when Equip's own folders were moved o
   });
 });
 
+test("an excluded agent keeps its revision after Equip's folder is moved and linked back", { skip: process.platform === "win32" }, async t => {
+  for (const store of ["intact", "deleted"] as const) for (const folder of ["writable", "read-only"] as const) await t.test(`store ${store}, agent folder ${folder}`, { skip: folder === "read-only" && !permissionsApply }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "equip-home-moved-")));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const home = join(root, "state"), agents = [{ id: "codex", path: join(root, "agents") }, { id: "opencode", path: join(root, "opencode") }];
+    const other = { ...skill("other"), id: "s2", name: "other" };
+    // The links name the home as it was before the move.
+    await synchronize(desired([skill("one")]), agents, home);
+    for (const agent of agents) {
+      await rm(join(agent.path, "demo"));
+      await symlink(join(home, "skills/demo"), join(agent.path, "demo"));
+    }
+    await rename(home, join(root, "moved"));
+    await symlink(join(root, "moved"), home);
+    if (store === "deleted") await rm(join(root, "moved/skills"), { recursive: true });
+    const pass = async (skills: Skill[], generation: number) =>
+      (await synchronize({ ...desired(skills), generation, excludedAgents: [{ agent: "opencode" }] }, agents, home)).map(receipt => receipt.status);
+    if (folder === "read-only") await chmod(agents[1].path, 0o555);
+    try {
+      const refused = store === "deleted" || folder === "read-only";
+      assert.deepEqual(await pass([skill("two", "r2"), other], 2), [refused ? "failed" : "synchronized", "synchronized"]);
+    } finally { await chmod(agents[1].path, 0o755); }
+    if (store === "deleted") await pass([skill("one"), other], 3);
+    assert.equal(await readFile(join(agents[1].path, "demo/SKILL.md"), "utf8"), "one");
+    assert.deepEqual(await pass([skill("two", "r2"), other], 4), ["synchronized", "synchronized"]);
+    assert.deepEqual(await Promise.all(agents.map(agent => readFile(join(agent.path, "demo/SKILL.md"), "utf8"))), ["two", "one"]);
+  });
+});
+
 test("removing a skill also removes a store that only links back to the agent's folder", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "equip-store-loop-")));
   t.after(() => rm(root, { recursive: true, force: true }));

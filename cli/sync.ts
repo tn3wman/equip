@@ -236,6 +236,12 @@ async function pointsTo(path: string, expected: string) {
     await linkTarget(path) === await location(resolve(expected));
 }
 
+/** Like pointsTo, but also when the link names the folder by a path that has since become an alias. */
+async function leadsTo(path: string, expected: string) {
+  return !!(await present(path))?.isSymbolicLink() &&
+    await location(await linkTarget(path)) === await location(resolve(expected));
+}
+
 /** One name per directory entry, however its folder is reached. */
 async function directoryEntry(path: string) {
   return join(await physical(dirname(path)), basename(path));
@@ -1050,7 +1056,7 @@ export async function synchronize(
     for (const [key, entry] of Object.entries(ledger.installs)) {
       if (!excludedDestination(desired, entry) || !entry.canonicalPath || entry.copied || entry.retainedFromCanonical) continue;
       try {
-        if (!await pointsTo(entry.path, entry.canonicalPath)) continue;
+        if (!await (entry.observed ? pointsTo : leadsTo)(entry.path, entry.canonicalPath)) continue;
         if (!await present(entry.canonicalPath)) throw new Error("its stored files are missing");
       } catch (error) {
         if (!entry.observed) unchecked.push({ entry, error });
@@ -1074,7 +1080,11 @@ export async function synchronize(
       const transactionId = randomUUID();
       const stage = `${entry.path}.equip-retained-${transactionId}`;
       try { await createManagedLink(retained,stage); }
-      catch (error) { await rm(stage,{recursive:true,force:true}); throw error; }
+      catch (error) {
+        await rm(stage,{recursive:true,force:true}).catch(() => {});
+        unchecked.push({ entry, error });
+        continue;
+      }
       if (process.platform === "win32") {
         const old = `${entry.path}.equip-old-${transactionId}`;
         await saveJsonAtomic(join(home,"transaction.json"),{destination:entry.path,stage,oldPath:old,hadOld:true,
