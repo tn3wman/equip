@@ -80,12 +80,16 @@ test("the enabled skills become one plugin, and only a change contacts GitHub ag
   assert.equal(f.visits.count, 1);
   assert.equal(f.commits(), 2);
 
+  // A followed branch keeps its name as the revision while its files change.
+  await f.publish(desired(alpha, { ...skill("beta", "1"), files: skill("beta", "moved").files }));
+  assert.match(f.show("plugins/equip/skills/beta/SKILL.md"), /moved$/);
+
   // Beta was removed or disabled in Equip, and alpha has a new revision.
   await f.publish(desired(skill("alpha", "2")));
   assert.deepEqual(f.files().filter(path => path.includes("/skills/")), ["plugins/equip/skills/alpha/SKILL.md"]);
   assert.match(f.show("plugins/equip/skills/alpha/SKILL.md"), /2$/);
   assert.equal(f.show("README.md"), "mine");
-  assert.equal(f.commits(), 3);
+  assert.equal(f.commits(), 4);
 });
 
 test("nothing is pushed unless GitHub confirms strangers can't see the repository", async t => {
@@ -113,10 +117,16 @@ const folder = async (work: string, path: string, files: Record<string, string>)
   await mkdir(join(work, path), { recursive: true });
   for (const [name, content] of Object.entries(files)) await writeFile(join(work, path, name), content);
 };
-const marketplace = (name: string, ...sources: string[]) => JSON.stringify({ name, plugins: sources.map(source => ({ name: "x", source })) });
+const marketplace = (name: string, ...sources: string[]) => JSON.stringify({ name, owner: { name: "Equip" }, plugins: sources.map(source => ({ name: "equip", source })) });
 const occupied: Array<[string, (work: string) => Promise<unknown>]> = [
   ["another marketplace", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("theirs", "./plugins/equip") })],
   ["a marketplace with the same name", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./elsewhere") })],
+  ["another author's marketplace with the same name", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./plugins/equip").replace("Equip", "Someone") })],
+  ["another plugin in a marketplace with the same name", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./plugins/equip").replace('"equip"', '"personal"') })],
+  ["a different plugin where Equip's goes", async work => {
+    await folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./plugins/equip") });
+    await folder(work, "plugins/equip/.claude-plugin", { "plugin.json": '{"name":"personal"}' });
+  }],
   ["a second plugin in the marketplace", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./plugins/equip", "./plugins/theirs") })],
   ["an unreadable marketplace", work => folder(work, ".claude-plugin", { "marketplace.json": "{" })],
   ["a marketplace that isn't an object", work => folder(work, ".claude-plugin", { "marketplace.json": "null" })],
@@ -154,14 +164,24 @@ test("Git settings can't send the push to another repository", async t => {
   f.bare(other);
   const slashes = (path: string) => path.replaceAll("\\", "/");
   const from = { ...f.from, remote: () => slashes(f.remote) };
-  await writeFile(f.config, `[url "${slashes(other)}"]\n\tpushInsteadOf = ${slashes(f.remote)}\n`);
-  assert.match(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), from) ?? "", /to another address/);
-  assert.equal(f.commits(other), 0);
-  assert.equal(f.commits(), 0);
+  const elsewhere = `[url "${slashes(other)}"]\n\t`, here = `[url "${slashes(f.remote)}"]\n\t`;
+  for (const config of [
+    `${elsewhere}pushInsteadOf = ${slashes(f.remote)}\n`,
+    `${elsewhere}insteadOf = ${slashes(f.remote)}\n`,
+    // Pushes stay, but the repository's present contents would be read from the other one.
+    `${elsewhere}insteadOf = ${slashes(f.remote)}\n${here}pushInsteadOf = ${slashes(f.remote)}\n`,
+  ]) {
+    await writeFile(f.config, config);
+    await chooseClaudeRepository(f.home, { repository, deviceId });
+    assert.match(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), from) ?? "", /to another address/, config);
+    assert.equal(f.commits(other), 0);
+    assert.equal(f.commits(), 0);
+  }
 
   for (const url of ["https://github.com/Owner/skills.git", "https://me@github.com/owner/skills", "git@github.com:owner/skills.git", "ssh://git@github.com/owner/skills.git", "ssh://git@ssh.github.com:443/owner/skills.git"])
     assert.ok(isGitHubAddress(url, repository), url);
-  for (const url of ["https://github.com/owner/skills-public.git", "https://github.com/x/owner/skills", "https://github.com.example.test/owner/skills", "https://example.test/github.com/owner/skills", "git@example.test:owner/skills.git", "git@github.com:other/skills.git"])
+  for (const url of ["https://github.com/owner/skills-public.git", "https://github.com/x/owner/skills", "https://github.com.example.test/owner/skills", "https://example.test/github.com/owner/skills", "git@example.test:owner/skills.git", "git@github.com:other/skills.git", "git@github.com:443/owner/skills.git",
+    "https://example.test?@github.com/owner/skills.git", "https://example.test#@github.com/owner/skills.git", "https://example.test\\@github.com/owner/skills.git", "https://github.com:8443/owner/skills.git", "http://github.com/owner/skills.git"])
     assert.ok(!isGitHubAddress(url, repository), url);
 });
 
@@ -217,9 +237,12 @@ test("a failure waits before asking GitHub again, and choosing the repository re
 
 test("a failed first publish can go back to the earlier choice, but not past a stop", async t => {
   const f = await setup(t);
+  await f.publish(desired(skill("alpha", "1")));
+  const before = await claudePluginStatus(f.home);
+  assert.ok(before.commit);
   const undo = await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId });
   await undo();
-  assert.equal((await claudePluginStatus(f.home)).repository, repository);
+  assert.deepEqual(await claudePluginStatus(f.home), before);
 
   const late = await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId });
   await stopClaudePlugin(f.home);
@@ -265,8 +288,9 @@ test("stopping during a push stays stopped, and a failed push is tried again", a
   assert.equal(f.commits(), 1);
 
   const stopping = { ...f.from, anonymousStatus: async () => { await stopClaudePlugin(f.home); return 404; } };
-  await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), stopping);
+  assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), stopping), undefined);
   assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
+  assert.equal(f.commits(), 1);
   await chooseClaudeRepository(f.home, { repository, deviceId });
   assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { ...stopping, remote: broken.remote }), undefined);
   assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
@@ -279,6 +303,7 @@ test("damaged saved files neither break a sync nor prevent a stop", async t => {
   const f = await setup(t);
   const state = desired(skill("alpha", "1"));
   await writeFile(join(f.home, "claude-plugin-result.json"), "{");
+  assert.equal((await claudePluginStatus(f.home)).repository, repository);
   assert.equal(await f.publish(state), undefined);
   assert.equal(f.commits(), 1);
   await writeFile(join(f.home, "claude-plugin.json"), "{");

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { skillRevision } from "../shared/library.ts";
 import type { DesiredState, Skill, SkillFile } from "../shared/types.ts";
 import { renameReplacing } from "./atomic.ts";
 
@@ -10,6 +11,8 @@ const marketplace = "equip-skills";
 const plugin = "equip";
 const manifestPath = ".claude-plugin/marketplace.json";
 const pluginPath = `plugins/${plugin}`;
+const pluginManifestPath = `${pluginPath}/.claude-plugin/plugin.json`;
+const owner = { name: "Equip" };
 
 /** The owner's choice. Only the command writes it, so a pass that is still pushing can't undo a stop. */
 interface Choice {
@@ -52,25 +55,36 @@ async function read<T>(path: string): Promise<T | undefined> {
   });
   return saved === undefined ? undefined : JSON.parse(saved);
 }
-async function save(path: string, value: Choice | Result) {
+async function replace(path: string, data: string | Buffer) {
   const temporary = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temporary, json(value), { mode: 0o600 });
-  await renameReplacing(temporary, path);
+  try {
+    await writeFile(temporary, data, { mode: 0o600 });
+    await renameReplacing(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
+const save = (path: string, value: Choice | Result) => replace(path, json(value));
 const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 
 /** Returns a way back to the earlier choice, for when the first publish fails. */
 export async function chooseClaudeRepository(home: string, choice: Choice) {
   await mkdir(home, { recursive: true });
-  const before = await readFile(choicePath(home)).catch(() => undefined);
+  const files = [choicePath(home), resultPath(home)];
+  const before = await Promise.all(files.map(path => readFile(path).catch(() => undefined)));
   await rm(resultPath(home), { force: true });
   await save(choicePath(home), choice);
   return async () => {
-    const now = await read<Choice>(choicePath(home));
-    if (now?.repository !== choice.repository || now.deviceId !== choice.deviceId) return;
-    if (before) await writeFile(choicePath(home), before);
-    else await stopClaudePlugin(home);
+    if (!await stillChosen(home, choice)) return;
+    for (const [index, path] of files.entries())
+      if (before[index]) await replace(path, before[index]);
+      else await rm(path, { force: true });
   };
+}
+async function stillChosen(home: string, choice: Choice) {
+  const now = await read<Choice>(choicePath(home));
+  return now?.repository === choice.repository && now.deviceId === choice.deviceId;
 }
 export async function stopClaudePlugin(home: string) {
   await rm(choicePath(home), { force: true });
@@ -78,7 +92,7 @@ export async function stopClaudePlugin(home: string) {
 export async function claudePluginStatus(home: string) {
   const choice = await read<Choice>(choicePath(home));
   if (!choice) return { repository: null };
-  const result = await read<Result>(resultPath(home));
+  const result = await read<Result>(resultPath(home)).catch(() => undefined);
   const { commit, publishedAt, error } = result?.repository === choice.repository ? result : {} as Partial<Result>;
   return { repository: choice.repository, commit, publishedAt, error };
 }
@@ -115,7 +129,7 @@ export async function publishClaudePlugin(home: string, deviceId: string | undef
         throw new Error(`this computer was connected again, so ${repository} is no longer updated. Run equip claude publish ${repository} to continue, or equip claude stop.`);
       const skills = [...desired.skills].sort((a, b) => a.name < b.name ? -1 : 1);
       const fingerprint = createHash("sha256")
-        .update(JSON.stringify(skills.map(skill => [skill.name, skill.revision])))
+        .update(JSON.stringify(skills.map(skill => [skill.name, skillRevision(skill.files)])))
         .digest("hex");
       if (last.fingerprint === fingerprint && !last.error) return;
       if (last.error && Date.now() - (last.failedAt ?? 0) < retryAfter) return `Claude apps plugin: ${last.error}`;
@@ -123,11 +137,12 @@ export async function publishClaudePlugin(home: string, deviceId: string | undef
       if (repeated) throw new Error(`two enabled skills are named ${repeated.name}. Disable one of them.`);
       for (const skill of skills) for (const file of skill.files) requireSafePath(skill.name, file.path);
       await requirePrivate(repository, from);
-      const commit = await push(from.remote(repository), repository, skills);
+      const commit = await push(from.remote(repository), repository, skills, () => stillChosen(home, choice));
+      if (!commit) return;
       await save(resultPath(home), { repository, fingerprint, commit, publishedAt: new Date().toISOString() });
     } catch (error) {
-      // Stopped meanwhile, so there is nothing left to put right.
-      if (!await read<Choice>(choicePath(home))) return;
+      // Stopped or changed meanwhile, so there is nothing left to put right.
+      if (!await stillChosen(home, choice)) return;
       await save(resultPath(home), { ...last, error: message(error), failedAt: Date.now() });
       throw error;
     }
@@ -144,7 +159,7 @@ function requireSafePath(name: string, path: string) {
 }
 
 /** Builds the commit straight from the published bytes: no checkout, so this computer's Git setup can't filter, sign or add to it. */
-async function push(remote: string, repository: string, skills: Skill[]) {
+async function push(remote: string, repository: string, skills: Skill[], wanted: () => Promise<boolean>) {
   const work = await mkdtemp(join(tmpdir(), "equip-claude-"));
   // A sync started from a Git hook inherits variables that point at that repository.
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
@@ -162,10 +177,11 @@ async function push(remote: string, repository: string, skills: Skill[]) {
   try {
     await git(["init", "--quiet", "--bare", "--template="]);
     await git(["remote", "add", "origin", remote]);
-    // This computer's Git setup can send a push somewhere other than the repository just checked.
-    for (const url of (await git(["remote", "get-url", "--push", "--all", "origin"])).split("\n"))
-      if (url !== remote && !isGitHubAddress(url, repository))
-        throw new Error(`this computer's Git settings would push ${repository} to another address, so nothing was published.`);
+    // This computer's Git setup can read from, or push to, somewhere other than the repository just checked.
+    for (const direction of [[], ["--push"]])
+      for (const url of (await git(["remote", "get-url", ...direction, "--all", "origin"])).split("\n"))
+        if (url !== remote && !isGitHubAddress(url, repository))
+          throw new Error(`this computer's Git settings send ${repository} to another address, so nothing was published.`);
 
     const head = await git(["ls-remote", "--symref", "origin", "HEAD"]);
     const branch = head.match(/^ref: (refs\/heads\/\S+)\tHEAD$/m)?.[1] ?? "refs/heads/main";
@@ -177,13 +193,14 @@ async function push(remote: string, repository: string, skills: Skill[]) {
     }
     await git(["fast-import", "--quiet"], commitStream(branch, parent, [
       { path: manifestPath, content: json({
-        name: marketplace, description: "Skills published from Equip", owner: { name: "Equip" },
+        name: marketplace, description: "Skills published from Equip", owner,
         plugins: [{ name: plugin, source: `./${pluginPath}`, description: "Skills published from Equip" }],
       }) },
-      { path: `${pluginPath}/.claude-plugin/plugin.json`, content: json({ name: plugin, description: "Skills published from Equip" }) },
+      { path: pluginManifestPath, content: json({ name: plugin, description: "Skills published from Equip" }) },
       ...skills.flatMap(skill => skill.files.map(file => ({ ...file, path: `${pluginPath}/skills/${skill.name}/${file.path}` }))),
     ]));
     if (parent && await git(["rev-parse", `${branch}^{tree}`]) === await git(["rev-parse", `${parent}^{tree}`])) return parent;
+    if (!await wanted()) return;
     await git(["push", "--quiet", "origin", `${branch}:${branch}`]);
     return await git(["rev-parse", branch]);
   } finally {
@@ -191,27 +208,34 @@ async function push(remote: string, repository: string, skills: Skill[]) {
   }
 }
 
-export function isGitHubAddress(url: string, repository: string) {
-  const [, name] = url.match(/^(?:https:\/\/(?:[^/@]+@)?github\.com\/|(?:ssh:\/\/)?git@(?:ssh\.)?github\.com(?::\d+)?[:/])(.+?)(?:\.git)?\/?$/i) ?? [];
-  return name?.toLowerCase() === repository.toLowerCase();
+export function isGitHubAddress(address: string, repository: string) {
+  const scp = address.match(/^git@(?:ssh\.)?github\.com:([^/].*)$/i)?.[1];
+  const url = scp === undefined && URL.canParse(address) ? new URL(address) : undefined;
+  const known = url && !url.search && !url.hash && (
+    url.protocol === "https:" && url.host === "github.com"
+    || url.protocol === "ssh:" && url.username === "git" && /^(ssh\.)?github\.com$/i.test(url.hostname));
+  const path = scp ?? (known ? url.pathname.slice(1) : undefined);
+  return path?.replace(/\/$/, "").replace(/\.git$/, "").toLowerCase() === repository.toLowerCase();
 }
 
 /** Equip replaces only its own marketplace file and plugin folder, so neither may already be someone else's. */
 async function requireRoom(git: (args: string[]) => Promise<string>, commit: string, repository: string) {
-  const entries = new Map((await git(["ls-tree", "-t", "-z", commit, "--", ".claude-plugin", manifestPath, "plugins", pluginPath]))
+  const entries = new Map((await git(["ls-tree", "-t", "-z", commit, "--", ".claude-plugin", manifestPath, "plugins", pluginPath, pluginManifestPath]))
     .split("\0").filter(Boolean).map(line => [line.slice(line.indexOf("\t") + 1), line.split(" ")[1]] as const));
   const taken = (path: string) => new Error(`${repository} already has its own ${path}. Choose an empty repository.`);
   for (const folder of [".claude-plugin", "plugins"])
     if (entries.has(folder) && entries.get(folder) !== "tree") throw taken(folder);
-  if (!entries.has(manifestPath)) {
-    if (entries.has(pluginPath)) throw taken(pluginPath);
-    return;
+  const written = async (path: string) => {
+    if (entries.get(path) !== "blob") return;
+    const text = await git(["cat-file", "blob", `${commit}:${path}`]);
+    try { return JSON.parse(text); } catch { /* Equip didn't write it. */ }
+  };
+  if (entries.has(manifestPath)) {
+    const found = await written(manifestPath);
+    if (found?.name !== marketplace || found.owner?.name !== owner.name || found.plugins?.length !== 1
+      || found.plugins[0]?.name !== plugin || found.plugins[0].source !== `./${pluginPath}`) throw taken(manifestPath);
   }
-  if (entries.get(manifestPath) !== "blob") throw taken(manifestPath);
-  const manifest = await git(["cat-file", "blob", `${commit}:${manifestPath}`]);
-  let found: { name?: unknown; plugins?: Array<{ source?: unknown }> } | undefined;
-  try { found = JSON.parse(manifest); } catch { /* Not one Equip wrote. */ }
-  if (found?.name !== marketplace || found.plugins?.length !== 1 || found.plugins[0]?.source !== `./${pluginPath}`) throw taken(manifestPath);
+  if (entries.has(pluginPath) && (!entries.has(manifestPath) || (await written(pluginManifestPath))?.name !== plugin)) throw taken(pluginPath);
 }
 
 function commitStream(branch: string, parent: string | undefined, files: SkillFile[]) {

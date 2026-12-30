@@ -30,9 +30,9 @@ import { getDesired } from "./desired.ts";
 import { consolidate } from "./consolidate.ts";
 import type { RecoveryArchive } from "./recovery.ts";
 import { discoverInstructionLocations, supportedInstructionLocations, synchronizeInstructions, syncLocalInstructions } from "./instructions.ts";
-import { acquireLock, renameReplacing } from "./atomic.ts";
+import { acquireLock, renameReplacing, whenFree } from "./atomic.ts";
 import { receiptFailureSummary } from "./receipt-summary.ts";
-import { historyCommand, noteCommand } from "./history.ts";
+import { busy, historyCommand, noteCommand } from "./history.ts";
 import { chooseClaudeRepository, claudePluginStatus, claudeRepository, publishClaudePlugin, requirePrivate, stopClaudePlugin } from "./claude.ts";
 
 const exec = promisify(execFile);
@@ -322,10 +322,10 @@ async function maybeUpdate(s: State) {
 }
 /** Names of skills and IDs of instructions whose edits the latest synchronization could not publish. */
 let unpublished: string[] = [];
-async function runSync(s: State) {
+async function runSync(s: State, first?: () => Promise<void>) {
   await mkdir(equipHome,{recursive:true});
-  const release = acquireLock(join(equipHome,'worker-sync.lock.sqlite'),'Equip synchronization is already running.');
-  try {return await applyState(s);}
+  const release = acquireLock(join(equipHome,'worker-sync.lock.sqlite'),busy);
+  try {await first?.(); return await applyState(s);}
   finally {release();}
 }
 function reportSync(receipts: Receipt[], failures: string[]) {
@@ -749,19 +749,17 @@ async function main() {
     if (!s.token) throw new Error("Connect this computer first: equip connect");
     const repository = claudeRepository(args[1]);
     await requirePrivate(repository);
-    const undo = await chooseClaudeRepository(equipHome, { repository, deviceId: s.deviceId });
-    let commit: string | undefined;
+    let undo: (() => Promise<void>) | undefined, commit: string | undefined;
     try {
-      await runSync(s);
+      // A pass already under way may have read the earlier choice.
+      await whenFree(busy, () => runSync(s, async () => {
+        undo = await chooseClaudeRepository(equipHome, { repository, deviceId: s.deviceId });
+      }));
       const result = await claudePluginStatus(equipHome);
       if (result.error || !result.commit) throw new Error(result.error ?? "Nothing was published. Run equip sync to see why.");
       commit = result.commit;
     } catch (error) {
-      if (error instanceof Error && error.message === "Equip synchronization is already running.") {
-        console.log("The active sync worker will publish it. Check equip claude status for completion.");
-        return;
-      }
-      await undo();
+      await undo?.();
       throw error;
     }
     console.log(`Published ${repository} at ${commit.slice(0, 7)}. This computer updates it after every skill change.

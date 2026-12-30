@@ -1,4 +1,4 @@
-import { setTimeout as sleep } from "node:timers/promises";
+import { whenFree } from "./atomic.ts";
 import type { SkillFile } from "../shared/types.ts";
 import { formatDiff, type HistoryEntry } from "../shared/history.ts";
 
@@ -38,20 +38,13 @@ export async function historyCommand(input: string[], call: Call) {
   return lines.join("\n");
 }
 
-const busy = "Equip synchronization is already running.";
+export const busy = "Equip synchronization is already running.";
 
 /** Publishes any pending edit, then describes it. Equip checks that the edit was published, and by this computer. */
 export async function noteCommand(args: string[], call: Call, sync: () => Promise<string[]>) {
   const [name, note] = args;
   if (args.length !== 2 || !note?.trim()) throw new Error('Use equip note <name> "why the change was made".');
-  let unpublished: string[];
-  for (let attempt = 0; ; attempt++) {
-    try { unpublished = await sync(); break; }
-    catch (error) {
-      if (!(error instanceof Error) || error.message !== busy || attempt >= 60) throw error;
-      await sleep(1_000);
-    }
-  }
+  const unpublished = await whenFree(busy, sync);
   const recorded = await call<{ name: string; revision: string }>(`${route(name)}/note`, { method: "POST", body: JSON.stringify({ note, unpublished }) });
   return `Recorded the reason for ${recorded.name} ${recorded.revision}.`;
 }

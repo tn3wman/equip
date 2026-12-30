@@ -38,6 +38,16 @@ export function tryLock(path: string): (() => void) | undefined {
   }
 }
 
+/** Runs again each second, for up to a minute, while another process holds the lock that `busy` names. */
+export async function whenFree<T>(busy: string, run: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await run(); }
+    catch (error) {
+      if (!(error instanceof Error) || error.message !== busy || attempt >= 60) throw error;
+      await new Promise(done => setTimeout(done, 1_000));
+    }
+  }
+}
 export function acquireLock(path: string, busy: string) {
   const release = tryLock(path);
   if (!release) throw new Error(busy);
