@@ -50,7 +50,7 @@ async function setup(t: TestContext, branch = "main") {
   };
   await choose();
   return {
-    root, home, remote, config, visits, from, bare, commits, choose, main, proposed, pulls,
+    root, home, remote, config, visits, from, bare, commits, choose, refs: () => git("--git-dir", remote, "for-each-ref"), main, proposed, pulls,
     publish: (state: DesiredState, device = deviceId) => publishClaudePlugin(home, device, state, { from }),
     first: async (state: DesiredState, options: { device?: string; repo?: string; from?: GitHub } = {}) =>
       publishClaudePlugin(home, options.device ?? deviceId, state, { first: await firstPublish(home, options.repo ?? repository), from: options.from ?? from }),
@@ -345,7 +345,8 @@ test("a damaged saved file neither breaks a sync nor prevents a stop or a new st
   const f = await setup(t);
   const state = desired(skill("alpha", "1"));
   await writeFile(join(f.home, "claude-plugin.json"), "{");
-  assert.match(await f.publish(state) ?? "", /^Claude apps plugin: /);
+  assert.match(await f.publish(state) ?? "", /^Claude apps plugin: .*is damaged/);
+  await assert.rejects(claudePluginStatus(f.home), /is damaged\. Run equip claude publish/);
   await stopClaudePlugin(f.home);
   assert.equal(await f.publish(state), undefined);
   assert.equal(f.commits(), 0);
@@ -374,6 +375,19 @@ test("a change reaches the default branch as a pull request, which is what Claud
   assert.equal(f.main(), third);
 });
 
+test("a branch named equip/publish that Equip didn't make is left alone", async t => {
+  for (const [name, state] of [["main", "beside the default branch"], ["equip/publish", "as the default branch"]]) {
+    const f = await setup(t, name);
+    await f.seed(work => writeFile(join(work, "README.md"), "theirs"));
+    const work = join(f.root, "seed");
+    if (name === "main") for (const args of [["commit", "--quiet", "--allow-empty", "--message", "unique"], ["push", "--quiet", "origin", "HEAD:refs/heads/equip/publish"]])
+      execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", "-C", work, ...args], { stdio: "ignore" });
+    const before = f.refs();
+    assert.match(await f.publish(desired(skill("alpha", "1"))) ?? "", /already uses the branch equip\/publish/, state);
+    assert.equal(f.refs(), before, state);
+  }
+});
+
 test("a stop at any point of a push keeps the default branch and stays stopped", async t => {
   const f = await setup(t);
   await f.publish(desired(skill("alpha", "1")));
@@ -392,9 +406,20 @@ test("a stop at any point of a push keeps the default branch and stays stopped",
 
 test("Git's own GitHub sign-in is used, and a missing one is explained without asking", async t => {
   const f = await setup(t);
-  await assert.rejects(gitHubToken(), /isn't signed in to GitHub/);
+  await assert.rejects(gitHubToken("owner/skills/pulls"), /isn't signed in to GitHub/);
   await writeFile(f.config, '[credential "https://github.com"]\n\thelper = "!f() { echo username=someone; echo password=synthetic; }; f"\n');
-  assert.equal(await gitHubToken(), "synthetic");
+  assert.equal(await gitHubToken("owner/skills"), "synthetic");
+  // Some computers keep one sign-in for each repository.
+  await writeFile(f.config, '[credential]\n\tuseHttpPath = true\n\thelper = "!f() { grep -qx path=owner/skills.git && echo username=someone && echo password=only-this; }; f"\n');
+  assert.equal(await gitHubToken("owner/skills/pulls"), "only-this");
+  await assert.rejects(gitHubToken("owner/other"), /isn't signed in to GitHub/);
+});
+
+test("a computer without Git is told so, not told to sign in", async t => {
+  const path = process.env.PATH, empty = await mkdtemp(join(tmpdir(), "equip-no-git-"));
+  t.after(async () => { process.env.PATH = path; await rm(empty, { recursive: true, force: true }); });
+  process.env.PATH = empty;
+  await assert.rejects(gitHubToken("owner/skills"), /Git is not installed/);
 });
 
 test("a repository is named as owner/repo or its GitHub address", () => {

@@ -13,7 +13,9 @@ const manifestPath = ".claude-plugin/marketplace.json";
 const pluginPath = `plugins/${plugin}`;
 const pluginManifestPath = `${pluginPath}/.claude-plugin/plugin.json`;
 const owner = { name: "Equip" };
-const proposal = "equip/publish";
+const proposal = "refs/heads/equip/publish";
+const committer = "Equip <equip@localhost>";
+const noGit = "Git is not installed on this computer.";
 
 /** The owner's decision and what the last pass did about it. */
 interface Saved {
@@ -46,7 +48,7 @@ const github: GitHub = {
   api: async (path, body) => {
     const response = await fetch(`https://api.github.com/repos/${path}`, {
       method: body ? "POST" : "GET",
-      headers: { accept: "application/vnd.github+json", "user-agent": "equip", authorization: `Bearer ${await gitHubToken()}` },
+      headers: { accept: "application/vnd.github+json", "user-agent": "equip", authorization: `Bearer ${await gitHubToken(path)}` },
       body: body && JSON.stringify(body),
       signal: AbortSignal.timeout(20_000),
     });
@@ -54,8 +56,10 @@ const github: GitHub = {
   },
   remote: repository => `https://github.com/${repository}.git`,
 };
-export async function gitHubToken() {
-  const answer = await runGit(["credential", "fill"], { input: "protocol=https\nhost=github.com\n\n" }).catch(() => "");
+export async function gitHubToken(path: string) {
+  const [name, repository] = path.split("/");
+  const answer = await runGit(["credential", "fill"], { input: `protocol=https\nhost=github.com\npath=${name}/${repository}.git\n\n` })
+    .catch(error => { if (error.message === noGit) throw error; return ""; });
   const token = answer.match(/^password=(.+)$/m)?.[1];
   if (!token) throw new Error("Git on this computer isn't signed in to GitHub over HTTPS. Sign in, for example with gh auth login, and try again.");
   return token;
@@ -67,7 +71,8 @@ async function read(home: string): Promise<Saved | undefined> {
     if (error.code === "ENOENT") return undefined;
     throw error;
   });
-  return text === undefined ? undefined : JSON.parse(text);
+  try { return text === undefined ? undefined : JSON.parse(text); }
+  catch { throw new Error(`${savedPath(home)} is damaged. Run equip claude publish <owner/repo> again, or equip claude stop.`); }
 }
 /** A damaged file holds no decision. */
 const decision = (home: string) => read(home).then(saved => saved?.id, () => undefined);
@@ -171,7 +176,7 @@ function runGit(args: string[], { input, work, about = "GitHub" }: { input?: str
   return new Promise<string>((done, fail) => {
     const child = execFile("git", named, { cwd: work ?? tmpdir(), env, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (!error) return done(stdout.trim());
-      fail(new Error((error as NodeJS.ErrnoException).code === "ENOENT" ? "Git is not installed on this computer."
+      fail(new Error((error as NodeJS.ErrnoException).code === "ENOENT" ? noGit
         : `git ${args[0]} failed for ${about}: ${stderr.trim() || error.message}`));
     });
     // When Git stops early, its own message says why.
@@ -194,13 +199,17 @@ async function push(repository: string, skills: Skill[], from: GitHub, wanted: (
         if (url !== remote && !isGitHubAddress(url, repository))
           throw new Error(`this computer's Git settings send ${repository} to another address, so nothing was published.`);
 
-    const head = await git(["ls-remote", "--symref", "origin", "HEAD"]);
-    const branch = head.match(/^ref: (refs\/heads\/\S+)\tHEAD$/m)?.[1] ?? "refs/heads/main";
+    const refs = await git(["ls-remote", "--symref", "origin", "HEAD", proposal]);
+    const branch = refs.match(/^ref: (refs\/heads\/\S+)\tHEAD$/m)?.[1] ?? "refs/heads/main";
+    const proposed = refs.split("\n").find(line => line.endsWith(`\t${proposal}`))?.split("\t")[0];
     let parent: string | undefined;
-    if (head) {
+    if (/^[0-9a-f]+\tHEAD$/m.test(refs)) {
       await git(["fetch", "--quiet", "--depth", "1", "--no-tags", "origin", "HEAD"]);
       parent = await git(["rev-parse", "FETCH_HEAD"]);
       await requireRoom(git, parent, repository);
+      if (proposed && proposed !== parent) await git(["fetch", "--quiet", "--depth", "1", "--no-tags", "origin", proposal]);
+      if (branch === proposal || proposed && !(await git(["cat-file", "commit", proposed])).includes(`\ncommitter ${committer} `))
+        throw new Error(`${repository} already uses the branch equip/publish. Choose an empty repository.`);
     }
     await git(["fast-import", "--quiet"], commitStream(branch, parent, [
       { path: manifestPath, content: json({
@@ -215,14 +224,14 @@ async function push(repository: string, skills: Skill[], from: GitHub, wanted: (
     if (parent) {
       // Claude syncs a merged pull request within seconds and ignores a plain push:
       // https://github.com/anthropics/claude-code/issues/93825. GitHub counts one as merged once its commit is on the branch.
-      await git(["push", "--quiet", "--force", "origin", `${branch}:refs/heads/${proposal}`]);
+      await git(["push", "--quiet", `--force-with-lease=${proposal}:${proposed ?? ""}`, "origin", `${branch}:${proposal}`]);
       const { status, body } = await from.api(`${repository}/pulls`, {
-        title: "Update skills from Equip", head: proposal, base: branch.replace("refs/heads/", ""),
+        title: "Update skills from Equip", head: proposal.replace("refs/heads/", ""), base: branch.replace("refs/heads/", ""),
         body: "Equip opens and merges this itself, because Claude syncs a marketplace when a pull request is merged.",
       });
       // One left open by an interrupted pass now carries this commit.
       if (status !== 201 && !JSON.stringify(body ?? "").includes("already exists"))
-        throw new Error(`GitHub would not open a pull request in ${repository} (HTTP ${status}), so nothing was published.`);
+        throw new Error(`GitHub would not open a pull request in ${repository} (HTTP ${status}), so the change waits on its branch equip/publish and Claude does not have it.`);
       if (!await wanted()) return;
     }
     await git(["push", "--quiet", "origin", `${branch}:${branch}`]);
@@ -265,7 +274,7 @@ async function requireRoom(git: (args: string[]) => Promise<string>, commit: str
 function commitStream(branch: string, parent: string | undefined, files: SkillFile[]) {
   const text = "Update skills from Equip\n";
   const parts: Array<string | Buffer> = [
-    `commit ${branch}\ncommitter Equip <equip@localhost> ${Math.floor(Date.now() / 1000)} +0000\ndata ${Buffer.byteLength(text)}\n${text}`,
+    `commit ${branch}\ncommitter ${committer} ${Math.floor(Date.now() / 1000)} +0000\ndata ${Buffer.byteLength(text)}\n${text}`,
     parent ? `from ${parent}\nD ${pluginPath}\n` : "",
   ];
   for (const file of files) {
