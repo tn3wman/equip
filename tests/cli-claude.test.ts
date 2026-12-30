@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { claudePluginStatus, claudeRepository, firstPublish, isGitHubAddress, publishClaudePlugin, stopClaudePlugin, type GitHub } from "../cli/claude.ts";
+import { claudePluginStatus, claudeRepository, firstPublish, gitHubToken, isGitHubAddress, publishClaudePlugin, stopClaudePlugin, type GitHub } from "../cli/claude.ts";
 import type { DesiredState, SkillFile } from "../shared/types.ts";
 
 const repository = "owner/skills", deviceId = "device-1";
@@ -29,17 +29,28 @@ async function setup(t: TestContext, branch = "main") {
   const bare = (path: string) => git("init", "--quiet", "--bare", `--initial-branch=${branch}`, path);
   const commits = (path = remote) => { try { return Number(git("-C", path, "rev-list", "--count", "--all")); } catch { return 0; } };
   bare(remote);
-  const visits = { count: 0, status: 404 };
-  const from: GitHub = { anonymousStatus: async () => { visits.count++; return visits.status; }, remote: () => remote };
+  const visits = { count: 0, status: 200, visibility: "private" };
+  const main = (path = remote) => { try { return git("--git-dir", path, "rev-parse", "--verify", `refs/heads/${branch}`); } catch { return undefined; } };
+  /** Pull requests asked for, with where the default branch stood at the time. */
+  const proposed: Array<{ head: string; base: string; at?: string }> = [];
+  const pulls = { status: 201, body: {} as object };
+  const from: GitHub = {
+    api: async (path, body: any) => {
+      if (!body) { visits.count++; assert.equal(path.split("/").length, 2); return { status: visits.status, body: { visibility: visits.visibility } }; }
+      assert.match(path, /\/pulls$/);
+      proposed.push({ head: git("--git-dir", remote, "rev-parse", body.head), base: body.base, at: main() });
+      return pulls;
+    },
+    remote: () => remote,
+  };
   /** A repository published to before, with nothing recorded about it. */
   const choose = async () => {
     await mkdir(home, { recursive: true });
-    await writeFile(join(home, "claude-plugin.json"), JSON.stringify({ repository, deviceId }));
-    await rm(join(home, "claude-plugin-result.json"), { force: true });
+    await writeFile(join(home, "claude-plugin.json"), JSON.stringify({ id: "chosen", repository, deviceId }));
   };
   await choose();
   return {
-    root, home, remote, config, visits, from, bare, commits, choose,
+    root, home, remote, config, visits, from, bare, commits, choose, main, proposed, pulls,
     publish: (state: DesiredState, device = deviceId) => publishClaudePlugin(home, device, state, { from }),
     first: async (state: DesiredState, options: { device?: string; repo?: string; from?: GitHub } = {}) =>
       publishClaudePlugin(home, options.device ?? deviceId, state, { first: await firstPublish(home, options.repo ?? repository), from: options.from ?? from }),
@@ -100,23 +111,23 @@ test("the enabled skills become one plugin, and only a change contacts GitHub ag
   assert.equal(f.commits(), 4);
 });
 
-test("nothing is pushed unless GitHub confirms strangers can't see the repository", async t => {
+test("nothing is pushed unless GitHub confirms the repository is private", async t => {
   const f = await setup(t);
   const state = desired(skill("alpha", "1"));
-  for (const [status, reason] of [[200, /is public/], [403, /could not confirm/]] as const) {
-    f.visits.status = status;
+  for (const [status, visibility, reason] of [[200, "public", /is public/], [200, "internal", /is internal/], [404, "private", /could not confirm/], [403, "private", /could not confirm/]] as const) {
+    Object.assign(f.visits, { status, visibility });
     assert.match(await f.publish(state) ?? "", reason);
     assert.match((await claudePluginStatus(f.home)).error ?? "", reason);
     assert.equal(f.commits(), 0);
     await f.choose();
   }
-  f.visits.status = 404;
+  Object.assign(f.visits, { status: 200, visibility: "private" });
   assert.equal(await f.publish(state), undefined);
   assert.equal((await claudePluginStatus(f.home)).error, undefined);
   assert.equal(f.commits(), 1);
 
   // Made public later: the next change stays here.
-  f.visits.status = 200;
+  f.visits.visibility = "public";
   assert.match(await f.publish(desired(skill("alpha", "2"))) ?? "", /is public/);
   assert.equal(f.commits(), 1);
 });
@@ -228,7 +239,7 @@ test("a failure waits before asking GitHub again, and choosing the repository re
   const state = desired(skill("alpha", "1"));
   f.visits.status = 403;
   const first = await f.publish(state);
-  f.visits.status = 404;
+  f.visits.status = 200;
   assert.equal(await f.publish(state), first);
   assert.equal(f.visits.count, 1);
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 11 * 60_000 });
@@ -238,7 +249,7 @@ test("a failure waits before asking GitHub again, and choosing the repository re
 
   f.visits.status = 403;
   assert.match(await f.publish(desired(skill("alpha", "2"))) ?? "", /could not confirm/);
-  f.visits.status = 404;
+  f.visits.status = 200;
   assert.equal(await f.first(desired(skill("alpha", "2"))), undefined);
   assert.equal((await claudePluginStatus(f.home)).error, undefined);
 });
@@ -248,10 +259,10 @@ test("a repository replaces the working one only once its first publish has succ
   await f.publish(desired(skill("alpha", "1")));
   const before = await claudePluginStatus(f.home);
   assert.ok(before.commit);
-  const looking: GitHub = { ...f.from, anonymousStatus: async () => {
+  const looking: GitHub = { ...f.from, api: async (path, body) => {
     // What an interruption here would leave behind.
     assert.deepEqual(await claudePluginStatus(f.home), before);
-    return 404;
+    return f.from.api(path, body);
   }, remote: () => join(f.root, "absent.git") };
   assert.match(await f.first(desired(skill("alpha", "1")), { repo: "owner/typo", from: looking }) ?? "", /git ls-remote failed for owner\/typo/);
   assert.deepEqual(await claudePluginStatus(f.home), before);
@@ -268,6 +279,7 @@ test("a stop cancels a first publish that was still waiting, whether or not one 
     await stopClaudePlugin(f.home);
     assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), { first, from: f.from }), undefined);
     assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
+    assert.equal(f.visits.count, 0);
     assert.equal(f.commits(), 0);
   }
   assert.equal(await f.first(desired(skill("alpha", "1"))), undefined);
@@ -295,6 +307,7 @@ test("the repository's own default branch is used", async t => {
   assert.equal(await f.publish(desired(skill("alpha", "1"))), undefined);
   assert.ok(f.files().includes("plugins/equip/skills/alpha/SKILL.md"));
   assert.equal(f.show("README.md"), "mine");
+  assert.equal(f.proposed[0].base, "trunk");
 });
 
 test("choosing the repository again adds no commit when it is already current", async t => {
@@ -316,7 +329,7 @@ test("stopping during a push stays stopped, and a failed push is tried again", a
   assert.equal(await f.publish(state), undefined);
   assert.equal(f.commits(), 1);
 
-  const stopping = { ...f.from, anonymousStatus: async () => { await stopClaudePlugin(f.home); return 404; } };
+  const stopping: GitHub = { ...f.from, api: async (path, body) => { await stopClaudePlugin(f.home); return f.from.api(path, body); } };
   assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { from: stopping }), undefined);
   assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
   assert.equal(f.commits(), 1);
@@ -328,17 +341,60 @@ test("stopping during a push stays stopped, and a failed push is tried again", a
   assert.equal(f.commits(), commits);
 });
 
-test("damaged saved files neither break a sync nor prevent a stop", async t => {
+test("a damaged saved file neither breaks a sync nor prevents a stop or a new start", async t => {
   const f = await setup(t);
   const state = desired(skill("alpha", "1"));
-  await writeFile(join(f.home, "claude-plugin-result.json"), "{");
-  assert.equal((await claudePluginStatus(f.home)).repository, repository);
-  assert.equal(await f.publish(state), undefined);
-  assert.equal(f.commits(), 1);
   await writeFile(join(f.home, "claude-plugin.json"), "{");
   assert.match(await f.publish(state) ?? "", /^Claude apps plugin: /);
   await stopClaudePlugin(f.home);
   assert.equal(await f.publish(state), undefined);
+  assert.equal(f.commits(), 0);
+  await writeFile(join(f.home, "claude-plugin.json"), "{");
+  assert.equal(await f.first(state), undefined);
+  assert.equal((await claudePluginStatus(f.home)).repository, repository);
+});
+
+test("a change reaches the default branch as a pull request, which is what Claude syncs", async t => {
+  const f = await setup(t);
+  await f.publish(desired(skill("alpha", "1")));
+  // An empty repository has nothing to open one against.
+  assert.equal(f.proposed.length, 0);
+  const first = f.main();
+  await f.publish(desired(skill("alpha", "2")));
+  assert.deepEqual(f.proposed, [{ head: f.main(), base: "main", at: first }]);
+
+  // One was left open by a pass that was interrupted.
+  Object.assign(f.pulls, { status: 422, body: { errors: [{ message: "A pull request already exists for owner:equip/publish." }] } });
+  assert.equal(await f.publish(desired(skill("alpha", "3"))), undefined);
+  const third = f.main();
+  assert.equal(f.proposed[1].head, third);
+
+  Object.assign(f.pulls, { status: 403, body: { message: "Resource not accessible" } });
+  assert.match(await f.publish(desired(skill("alpha", "4"))) ?? "", /would not open a pull request in owner\/skills \(HTTP 403\)/);
+  assert.equal(f.main(), third);
+});
+
+test("a stop at any point of a push keeps the default branch and stays stopped", async t => {
+  const f = await setup(t);
+  await f.publish(desired(skill("alpha", "1")));
+  const first = f.main();
+  for (const when of ["asking whether it is private", "opening the pull request"]) {
+    await f.choose();
+    const stopping: GitHub = { ...f.from, api: async (path, body) => {
+      if (Boolean(body) === (when === "opening the pull request")) await stopClaudePlugin(f.home);
+      return f.from.api(path, body);
+    } };
+    assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { from: stopping }), undefined, when);
+    assert.equal(f.main(), first, when);
+    assert.deepEqual(await claudePluginStatus(f.home), { repository: null }, when);
+  }
+});
+
+test("Git's own GitHub sign-in is used, and a missing one is explained without asking", async t => {
+  const f = await setup(t);
+  await assert.rejects(gitHubToken(), /isn't signed in to GitHub/);
+  await writeFile(f.config, '[credential "https://github.com"]\n\thelper = "!f() { echo username=someone; echo password=synthetic; }; f"\n');
+  assert.equal(await gitHubToken(), "synthetic");
 });
 
 test("a repository is named as owner/repo or its GitHub address", () => {

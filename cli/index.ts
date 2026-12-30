@@ -33,7 +33,7 @@ import { discoverInstructionLocations, supportedInstructionLocations, synchroniz
 import { acquireLock, renameReplacing, whenFree } from "./atomic.ts";
 import { receiptFailureSummary } from "./receipt-summary.ts";
 import { busy, historyCommand, noteCommand } from "./history.ts";
-import { claudePluginStatus, claudeRepository, firstPublish, publishClaudePlugin, requirePrivate, stopClaudePlugin } from "./claude.ts";
+import { claudePluginStatus, claudeRepository, firstPublish, publishClaudePlugin, stopClaudePlugin } from "./claude.ts";
 
 const exec = promisify(execFile);
 const run = (file: string, commandArgs: string[]) => exec(file, commandArgs);
@@ -750,14 +750,14 @@ async function main() {
     if (!s.token) throw new Error("Connect this computer first: equip connect");
     const repository = claudeRepository(args[1]);
     const first = await firstPublish(equipHome, repository);
-    await requirePrivate(repository);
     let failure: string | undefined = "Nothing was published. Run equip sync to see why.";
     await whenFree(busy, () => runSync(s, async desired => {
       failure = await publishClaudePlugin(equipHome, s.deviceId, desired, { first });
       return undefined; // Reported below. It isn't a fault of this computer's sync.
     }));
+    if (failure) throw new Error(failure);
     const { commit, ...now } = await claudePluginStatus(equipHome);
-    if (failure || now.repository !== repository || !commit) throw new Error(failure ?? "Publishing was stopped.");
+    if (now.repository !== repository || !commit) throw new Error("Another equip claude command ran meanwhile, so this one was abandoned.");
     console.log(`Published ${repository} at ${commit.slice(0, 7)}. This computer updates it after every skill change.
 Set it up once in your Claude account: https://claude.ai/customize/plugins, Add > Add marketplace, choose ${repository}, then add the equip plugin.`);
     return;

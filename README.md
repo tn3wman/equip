@@ -36,11 +36,13 @@ If a CLI update fails, `equip status` reports `lastUpdateError`. Skills continue
 
 These apps read skills from your Claude account, not from your computer. Equip can keep a plugin there current through a private GitHub repository:
 
-1. Create an empty private repository.
-2. On one computer that stays on and can push to it with Git, run `equip claude publish <owner/repo>`. Every enabled skill goes into one plugin, and later syncs push only when a skill changes. Equip writes only `.claude-plugin/marketplace.json` and `plugins/equip`, and refuses a repository where either belongs to something else. Before each push, Equip checks that the repository can't be seen without signing in, and stops if it can.
+1. Create an empty private repository, and give the [Claude GitHub app](https://github.com/apps/claude) access to it.
+2. On one computer that stays on and has Git signed in to GitHub over HTTPS, run `equip claude publish <owner/repo>`. Every enabled skill goes into one plugin, and later syncs publish only when a skill changes. Before each publish, Equip checks with GitHub that the repository is private, and stops if it isn't. Equip writes only `.claude-plugin/marketplace.json` and `plugins/equip`, and refuses a repository where either belongs to something else.
 3. In Claude, open [Plugins](https://claude.ai/customize/plugins), choose **Add > Add marketplace**, pick the repository, keep **Sync automatically** on, and add the **equip** plugin.
 
-`equip claude status` shows the last published commit. To see whether Claude has it, compare that with the commit under **Add > Manage marketplaces**. If Claude stays behind, choose **Check for updates** there, and review any permission request from the Claude app in your [GitHub settings](https://github.com/settings/installations). `equip claude stop` ends publishing. After connecting that computer to Equip again, repeat `equip claude publish <owner/repo>`.
+Claude syncs a personal marketplace when a pull request is merged, but [not after a plain push](https://github.com/anthropics/claude-code/issues/93825). So Equip sends each change to an `equip/publish` branch, opens a pull request, and merges it itself. A required review or a failing check on that repository stops this.
+
+`equip claude status` shows the last published commit. To see whether Claude has it, compare that with the commit under **Add > Manage marketplaces**. If Claude stays behind, choose **Check for updates** there. `equip claude stop` ends publishing. After connecting that computer to Equip again, repeat `equip claude publish <owner/repo>`.
 
 Claude Code can load account plugins too, which would list each skill twice on a computer that Equip already syncs. If that happens, run `claude plugin disable equip@synced` there.
 
