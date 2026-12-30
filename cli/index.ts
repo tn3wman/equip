@@ -31,6 +31,7 @@ import type { RecoveryArchive } from "./recovery.ts";
 import { discoverInstructionLocations, supportedInstructionLocations, synchronizeInstructions, syncLocalInstructions } from "./instructions.ts";
 import { acquireLock, renameReplacing } from "./atomic.ts";
 import { receiptFailureSummary } from "./receipt-summary.ts";
+import { historyCommand, noteCommand } from "./history.ts";
 
 const exec = promisify(execFile);
 const run = (file: string, commandArgs: string[]) => exec(file, commandArgs);
@@ -642,6 +643,9 @@ const usage = `Usage: equip <command> [options]
   local add <path>           Publish a local skill folder to Equip
   local remove <skill-name>  Delete a skill from Equip and its unchanged managed installations
   local status               Show whether automatic local publishing is enabled
+  history [name]             List published revisions with their reasons, newest first [--limit N]
+          <name> --diff [REV]  Show what a revision changed (default: the current one) [--from REV]
+  note <name> <reason>       Sync, then record why this computer's latest edit was made
   library import <path>      Copy a skill library folder into Equip [--name NAME]
   library unlink             Unlink a folder linked by an older release
   profile list|add|remove <name> [--agent ID]
@@ -738,6 +742,14 @@ async function main() {
       return;
     }
     throw new Error("Use equip local add /path/to/skill, equip local remove <skill-name>, or equip local status. Enable automatic local publishing in Computers.");
+  }
+  if (command === "history" || command === "note") {
+    const s = await state();
+    if (!s.token) throw new Error("Connect this computer first: equip connect");
+    const call = <T>(path: string, init?: RequestInit) => request<T>(path, init, s.token, s.server || server);
+    if (command === "history") console.log(await historyCommand(args, call));
+    else console.log(await noteCommand(args, equipHome, call, () => runSync(s), () => getDesired(equipHome, s.server || server, s.token!)));
+    return;
   }
   if (command === "connect") {
     const existing = await state();

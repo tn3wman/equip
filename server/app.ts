@@ -26,6 +26,7 @@ import type {
   Workspace,
 } from "../shared/types.ts";
 import { instructionEnabled, instructionKey } from "../shared/instructions.ts";
+import { findVersion, noteLimit, previousVersion, type HistoryEntry } from "../shared/history.ts";
 import { discoverSkills, fetchSkillSafety } from "../shared/discovery.ts";
 import { skillArchive } from "../shared/archive.ts";
 import { demoCatalog } from "./catalog.ts";
@@ -1998,6 +1999,79 @@ export async function createApp(
     req.deviceId = row.device_id;
     next();
   };
+  const historyItems = (workspace: Workspace) => [
+    ...workspace.skills.map(item => ({ kind: "skill" as const, name: item.name, aliases: [item.name], item })),
+    ...(workspace.instructions ?? []).map(item => ({ kind: "instructions" as const, name: item.title,
+      aliases: [item.id, item.title, item.filename], item })),
+  ];
+  const historyItem = (workspace: Workspace, name: string) => {
+    const matches = historyItems(workspace).filter(entry =>
+      entry.aliases.some(alias => alias.toLowerCase() === name.toLowerCase()));
+    if (!matches.length) throw httpError(404, `No skill or instructions named ${name}.`);
+    if (matches.length > 1) throw httpError(409, `Several documents are named ${name}. Use an ID: ${matches.map(entry => entry.item.id).join(", ")}.`);
+    return matches[0];
+  };
+  const historyEntries = ({ kind, name, item }: ReturnType<typeof historyItem>): HistoryEntry[] => {
+    const current = item.versions.find(version => version.revision === item.revision);
+    return item.versions.map(version => ({ kind, name, revision: version.revision, createdAt: version.createdAt,
+      message: version.message, ...(version.note ? { note: version.note } : {}), current: version === current }));
+  };
+  const accountMetadata = async (accountId: string) => {
+    const row = await db.get<{workspace:string}>("SELECT workspace FROM accounts WHERE id=?", accountId);
+    if (!row) throw httpError(401, "invalid_token");
+    return JSON.parse(row.workspace) as Workspace;
+  };
+  app.get("/api/device/history", deviceIdentityAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const entries = historyItems(await accountMetadata(req.accountId!)).flatMap(historyEntries);
+      res.json(entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+    } catch (error) { next(error); }
+  });
+  app.get("/api/device/history/:name", deviceIdentityAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      res.json(historyEntries(historyItem(await accountMetadata(req.accountId!), String(req.params.name))));
+    } catch (error) { next(error); }
+  });
+  app.get("/api/device/history/:name/diff", deviceIdentityAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const metadata = await accountMetadata(req.accountId!);
+      const { item } = historyItem(metadata, String(req.params.name));
+      const select = (value: unknown) => {
+        const version = findVersion(item.versions, String(value));
+        if (!version) throw httpError(404, `Revision ${String(value)} was not found, or matches several revisions.`);
+        return version;
+      };
+      const version = select(req.query.revision ?? item.revision);
+      const base = req.query.from === undefined ? previousVersion(item.versions, version) : select(req.query.from);
+      // Load file contents for these two versions only.
+      const ids = [version.id, base?.id];
+      item.versions = item.versions.filter(entry => ids.includes(entry.id));
+      for (const field of ["skills", "instructions", "retiredSkills", "retiredInstructions"] as const)
+        (metadata as any)[field] = (metadata[field] ?? []).filter(entry => entry.id === item.id);
+      const loaded = historyItems(parseWorkspace(await readWorkspaceWithOptions(db, req.accountId!, JSON.stringify(metadata), { devices: false })))[0].item.versions;
+      const files = (id?: string) => loaded.find(entry => entry.id === id)?.files ?? [];
+      res.json({ revision: version.revision, from: base?.revision, before: files(base?.id), after: files(version.id) });
+    } catch (error) { next(error); }
+  });
+  app.post(
+    "/api/device/history/:name/note",
+    deviceIdentityAuth,
+    workspaceHandler(async (req: AuthedRequest, res, next) => {
+      try {
+        const device = req.workspace!.devices.find(entry => entry.id === req.deviceId)!;
+        if (!device.localSync?.enabled) throw httpError(403, "Local publishing is disabled for this computer, so it can't describe changes.");
+        const { item } = historyItem(req.workspace!, String(req.params.name));
+        const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
+        if (!note || note.length > noteLimit) throw httpError(400, `A note needs 1 to ${noteLimit} characters.`);
+        const version = item.versions.find(entry => entry.revision === item.revision);
+        if (!version || req.body?.revision !== item.revision)
+          throw httpError(409, "The Equip revision changed. Run the command again after reviewing the new revision.");
+        version.note = note;
+        await saveWorkspace(db, req.accountId!, req.workspace!);
+        res.json({ revision: version.revision, note });
+      } catch (error) { next(error); }
+    }),
+  );
   app.delete(
     "/api/device/skills/:id",
     deviceIdentityAuth,

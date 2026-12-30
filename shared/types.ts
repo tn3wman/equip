@@ -15,6 +15,8 @@ export interface Version {
   revision: string;
   createdAt: string;
   message: string;
+  /** Why the change was made, recorded by the computer that published it. */
+  note?: string;
   files: SkillFile[];
 }
 export interface Target {
