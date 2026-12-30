@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,7 +10,7 @@ import { findVersion, formatDiff, previousVersion } from "../shared/history.ts";
 import type { Version } from "../shared/types.ts";
 
 const version = (revision: string, createdAt: string, message = "Published"): Version =>
-  ({ id: revision, revision, createdAt, message, files: [] });
+  ({ id: `version_${revision}`, revision, createdAt, message, files: [] });
 
 test("recovered copies never stand in for the published version before a change", () => {
   const third = version("ccc", "2026-03-01"), second = version("abb", "2026-02-01"), first = version("abc", "2026-01-01");
@@ -21,6 +21,12 @@ test("recovered copies never stand in for the published version before a change"
   assert.equal(previousVersion(versions, recovered), second);
   assert.equal(findVersion(versions, "cc"), third);
   assert.equal(findVersion(versions, "ab"), undefined);
+
+  // A rollback publishes the same revision again, and a refreshed page holds new objects for the same versions.
+  const restored = { ...first, id: "restored", createdAt: "2026-04-01" };
+  assert.equal(previousVersion([restored, ...versions], { ...third }), second);
+  assert.equal(findVersion([restored, ...versions], "abc"), restored);
+  assert.equal(findVersion([restored, ...versions], first.id), first);
 });
 
 test("a diff shows changed lines with context and names added, removed and binary files", () => {
@@ -33,6 +39,10 @@ test("a diff shows changed lines with context and names added, removed and binar
     "=== old.md (removed)", "@@ line 1 @@", "-gone", "+",
   ].join("\n"));
   assert.equal(formatDiff(before, before), "");
+  const binary = { path: "run", content: "/wA=", encoding: "base64" as const };
+  assert.equal(formatDiff([binary], [{ ...binary, mode: 0o755 }]), "=== run (now executable)");
+  assert.equal(formatDiff([{ path: "run.sh", content: "a", mode: 0o755 }], [{ path: "run.sh", content: "b" }]),
+    "=== run.sh (modified, no longer executable)\n@@ line 1 @@\n-a\n+b");
 });
 
 test("a computer records why it changed a skill or instructions, and every computer can read it", { timeout: 60_000 }, async () => {
@@ -104,11 +114,47 @@ test("a computer records why it changed a skill or instructions, and every compu
     await writeFile(join(reader.home, "skills/noted/SKILL.md"), source.replace("Original", "Stray"));
     const stray = await cli(reader.home, ["note", "noted", "Unpublished"]);
     assert.equal(stray.code, 1);
-    assert.match(stray.output, /was not published/);
+    assert.match(stray.output, /no reason was recorded/);
     assert.match((await cli(reader.home, ["history", "missing"])).output, /No skill or instructions named missing/);
     assert.equal((await cli(reader.home, ["history", "--diff"])).code, 1);
     assert.equal((await fetch(`${base}/api/device/history`)).status, 401);
     assert.equal(await readFile(skillPath, "utf8"), source.replace("Original", "Third"));
+
+    // An executable instruction file is compared with its mode.
+    if (process.platform !== "win32") {
+      await chmod(rules, 0o755);
+      const executable = await cli(writer.home, ["note", "AGENTS.md", "Executable"]);
+      assert.equal(executable.code, 0, executable.output);
+    }
+
+    // An edit made in an agent's own copy is a conflict, so the published revision keeps its reason.
+    const installed = join(writer.home, "agents/.codex/AGENTS.md");
+    const published = await readFile(installed, "utf8");
+    await rm(installed);
+    await writeFile(installed, published + "Unpublished\n");
+    const conflicted = await cli(writer.home, ["note", "AGENTS.md", "Wrong revision"]);
+    assert.equal(conflicted.code, 1);
+    assert.match(conflicted.output, /no reason was recorded/);
+    assert.doesNotMatch((await cli(writer.home, ["history", "AGENTS.md"])).output, /Wrong revision/);
+
+    // Synchronizing can replace this computer's edit with one from elsewhere, which keeps its own reason.
+    await request(`/api/skills/${draft.id}/publish`, { files: [{ path: "SKILL.md", content: source.replace("Original", "Elsewhere") }] });
+    const replaced = await cli(writer.home, ["note", "noted", "Describes Third"]);
+    assert.equal(replaced.code, 1, replaced.output);
+    assert.match(replaced.output, /differed from the revision now in Equip/);
+
+    // A rollback repeats a revision. History lists it newest first, and the ID selects one publication.
+    const { versions } = await request(`/api/skills/${draft.id}`, undefined, "GET");
+    const original = versions.at(-1);
+    await request(`/api/skills/${draft.id}/rollback`, { versionId: original.id });
+    assert.match((await cli(reader.home, ["history", "noted", "--limit", "1"])).output, new RegExp(`^${original.revision}  version_\\S+  .*Rolled back`));
+    assert.match((await cli(reader.home, ["history", "noted", "--diff"])).output, /-Elsewhere\n\+Original/);
+    assert.match((await cli(reader.home, ["history", "noted", "--diff", original.id])).output, /first version → /);
+
+    // Instructions may share a skill's name. The IDs in the message work.
+    await request("/api/instructions", { title: "noted", filename: "AGENTS.md", scope: "global", files: [{ path: "AGENTS.md", content: "Other\n" }] });
+    assert.match((await cli(reader.home, ["history", "noted"])).output, new RegExp(draft.id));
+    assert.match((await cli(reader.home, ["history", draft.id])).output, /Rolled back/);
   } finally {
     await new Promise<void>(done => listener.close(() => done()));
     await close();

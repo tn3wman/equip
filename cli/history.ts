@@ -1,9 +1,9 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { DesiredState, SkillFile } from "../shared/types.ts";
+import type { DesiredState, Receipt, SkillFile } from "../shared/types.ts";
 import { formatDiff, type HistoryEntry } from "../shared/history.ts";
 import { fileHashes, sameInstalledFileHashes } from "./file-state.ts";
+import { snapshot } from "./instructions.ts";
 import { collectSkillFiles } from "./library.ts";
 
 type Call = <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -33,8 +33,9 @@ export async function historyCommand(input: string[], call: Call) {
   }
   const entries = await call<HistoryEntry[]>(name ? route(name) : "/api/device/history");
   if (!entries.length) return "No published revisions.";
+  const repeated = (entry: HistoryEntry) => entries.some(other => other.id !== entry.id && other.name === entry.name && other.revision === entry.revision);
   const lines = entries.slice(0, limit).flatMap(entry => [
-    [entry.revision, entry.createdAt.slice(0, 16).replace("T", " ") + "Z", ...(name ? [] : [entry.name]), entry.message, ...(entry.current && name ? ["(current)"] : [])].join("  "),
+    [entry.revision, ...(name && repeated(entry) ? [entry.id] : []), entry.createdAt.slice(0, 16).replace("T", " ") + "Z", ...(name ? [] : [entry.name]), entry.message, ...(entry.current && name ? ["(current)"] : [])].join("  "),
     ...(entry.note ? [`    ${entry.note.replace(/\n/g, "\n    ")}`] : []),
   ]);
   if (entries.length > limit) lines.push(`${entries.length - limit} older. Use --limit to see more.`);
@@ -44,27 +45,33 @@ export async function historyCommand(input: string[], call: Call) {
 const busy = "Equip synchronization is already running.";
 
 /** The background worker may publish an edit first, so the reason is attached to the published revision afterwards. */
-export async function noteCommand(args: string[], home: string, call: Call, sync: () => Promise<unknown>, desiredState: () => Promise<DesiredState>) {
+export async function noteCommand(args: string[], home: string, call: Call, sync: () => Promise<Receipt[]>, desiredState: () => Promise<DesiredState>) {
   const [name, note] = args;
   if (args.length !== 2 || !note?.trim()) throw new Error('Use equip note <name> "why the change was made".');
+  const items = (desired: DesiredState) => [
+    ...desired.skills.map(item => ({ item, aliases: [item.id, item.name], read: () => collectSkillFiles(join(home, "skills", item.name)) })),
+    ...(desired.instructions ?? []).map(item => ({ item, aliases: [item.id, item.title, item.filename],
+      read: async () => (await snapshot(join(home, "instructions", item.id, item.filename), item.filename)).files })),
+  ];
+  const matches = items(await desiredState()).filter(entry => entry.aliases.some(alias => alias.toLowerCase() === name.toLowerCase()));
+  if (!matches.length) throw new Error(`${name} is not installed on this computer.`);
+  if (matches.length > 1) throw new Error(`Several documents are named ${name}. Use an ID: ${matches.map(entry => entry.item.id).join(", ")}.`);
+  // The reason describes the files as they are now. Synchronizing can replace them with another computer's edit.
+  const { item: { id }, read } = matches[0];
+  const described = fileHashes(await read());
+  let receipts: Receipt[];
   for (let attempt = 0; ; attempt++) {
-    try { await sync(); break; }
+    try { receipts = await sync(); break; }
     catch (error) {
       if (!(error instanceof Error) || error.message !== busy || attempt >= 60) throw error;
       await sleep(1_000);
     }
   }
-  const desired = await desiredState();
-  const matches = (values: string[]) => values.some(value => value.toLowerCase() === name.toLowerCase());
-  const skill = desired.skills.find(item => matches([item.name]));
-  const document = desired.instructions?.find(item => matches([item.id, item.title, item.filename]));
-  const item = skill ?? document;
-  if (!item) throw new Error(`${name} is not installed on this computer.`);
-  const local: SkillFile[] = skill
-    ? await collectSkillFiles(join(home, "skills", skill.name))
-    : [{ path: document!.filename, content: await readFile(join(home, "instructions", document!.id, document!.filename), "utf8") }];
-  if (!sameInstalledFileHashes(fileHashes(local), fileHashes(item.files)))
-    throw new Error(`The local copy of ${name} differs from Equip, so its edit was not published. Check equip status.`);
-  await call(`${route(skill ? skill.name : document!.id)}/note`, { method: "POST", body: JSON.stringify({ revision: item.revision, note }) });
-  return `Recorded the reason for ${name} ${item.revision}.`;
+  const blocked = receipts.find(receipt => receipt.skillId === id && receipt.status !== "synchronized");
+  if (blocked) throw new Error(`The ${blocked.agent} copy of ${name} is ${blocked.status}, so no reason was recorded. ${blocked.message ?? "Check equip status."}`);
+  const published = items(await desiredState()).find(entry => entry.item.id === id)?.item;
+  if (!published || !sameInstalledFileHashes(described, fileHashes(published.files)))
+    throw new Error(`The local copy of ${name} differed from the revision now in Equip, so its edit was not published. Check equip status.`);
+  await call(`${route(id)}/note`, { method: "POST", body: JSON.stringify({ revision: published.revision, note }) });
+  return `Recorded the reason for ${name} ${published.revision}.`;
 }

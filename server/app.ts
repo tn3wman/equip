@@ -45,7 +45,7 @@ import {
   type LibrarySnapshotSkill,
 } from "../shared/library.ts";
 
-import { readWorkspace, readWorkspaceWithOptions, writeWorkspace, migrateWorkspaces } from "./workspace-store.ts";
+import { readVersionFiles, readWorkspace, readWorkspaceWithOptions, writeWorkspace, migrateWorkspaces } from "./workspace-store.ts";
 import { PollCache } from "./poll-cache.ts";
 import { updateHeartbeat } from "./heartbeat.ts";
 import { hydrateDeviceFiles } from "./device-files.ts";
@@ -2000,7 +2000,7 @@ export async function createApp(
     next();
   };
   const historyItems = (workspace: Workspace) => [
-    ...workspace.skills.map(item => ({ kind: "skill" as const, name: item.name, aliases: [item.name], item })),
+    ...workspace.skills.map(item => ({ kind: "skill" as const, name: item.name, aliases: [item.id, item.name], item })),
     ...(workspace.instructions ?? []).map(item => ({ kind: "instructions" as const, name: item.title,
       aliases: [item.id, item.title, item.filename], item })),
   ];
@@ -2013,8 +2013,9 @@ export async function createApp(
   };
   const historyEntries = ({ kind, name, item }: ReturnType<typeof historyItem>): HistoryEntry[] => {
     const current = item.versions.find(version => version.revision === item.revision);
-    return item.versions.map(version => ({ kind, name, revision: version.revision, createdAt: version.createdAt,
-      message: version.message, ...(version.note ? { note: version.note } : {}), current: version === current }));
+    return item.versions.map(version => ({ kind, name, id: version.id, revision: version.revision, createdAt: version.createdAt,
+      message: version.message, ...(version.note ? { note: version.note } : {}), current: version === current }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   };
   const accountMetadata = async (accountId: string) => {
     const row = await db.get<{workspace:string}>("SELECT workspace FROM accounts WHERE id=?", accountId);
@@ -2043,14 +2044,8 @@ export async function createApp(
       };
       const version = select(req.query.revision ?? item.revision);
       const base = req.query.from === undefined ? previousVersion(item.versions, version) : select(req.query.from);
-      // Load file contents for these two versions only.
-      const ids = [version.id, base?.id];
-      item.versions = item.versions.filter(entry => ids.includes(entry.id));
-      for (const field of ["skills", "instructions", "retiredSkills", "retiredInstructions"] as const)
-        (metadata as any)[field] = (metadata[field] ?? []).filter(entry => entry.id === item.id);
-      const loaded = historyItems(parseWorkspace(await readWorkspaceWithOptions(db, req.accountId!, JSON.stringify(metadata), { devices: false })))[0].item.versions;
-      const files = (id?: string) => loaded.find(entry => entry.id === id)?.files ?? [];
-      res.json({ revision: version.revision, from: base?.revision, before: files(base?.id), after: files(version.id) });
+      const [after, before = []] = await readVersionFiles(db, req.accountId!, base ? [version, base] : [version]);
+      res.json({ revision: version.revision, from: base?.revision, before, after });
     } catch (error) { next(error); }
   });
   app.post(

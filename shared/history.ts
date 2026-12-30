@@ -1,4 +1,4 @@
-import { compareSkillFiles, diffLines, type DiffLine } from "./conflicts.ts";
+import { compareSkillFiles, diffLines, type DiffLine, type FileComparison } from "./conflicts.ts";
 import type { SkillFile, Version } from "./types.ts";
 
 export const noteLimit = 1_000;
@@ -7,6 +7,8 @@ export const noteLimit = 1_000;
 export interface HistoryEntry {
   kind: "skill" | "instructions";
   name: string;
+  /** Identifies one publication when several share a revision, such as after a rollback. */
+  id: string;
   revision: string;
   createdAt: string;
   message: string;
@@ -21,12 +23,12 @@ export function previousVersion<T extends Version>(versions: T[], version: T): T
   const published = versions.filter(item => !recoveredVersion(item));
   return recoveredVersion(version)
     ? published.find(item => item.createdAt <= version.createdAt)
-    : published[published.indexOf(version) + 1];
+    : published[published.findIndex(item => item.id === version.id) + 1];
 }
 
-/** Finds a version by full revision or unique prefix. */
-export function findVersion<T extends Pick<Version, "revision">>(versions: T[], revision: string): T | undefined {
-  const exact = versions.find(item => item.revision === revision);
+/** Finds a version by its ID, or the latest one with a full revision or unique prefix. */
+export function findVersion<T extends Pick<Version, "id" | "revision">>(versions: T[], revision: string): T | undefined {
+  const exact = versions.find(item => item.id === revision) ?? versions.find(item => item.revision === revision);
   if (exact || !revision) return exact;
   const matches = versions.filter(item => item.revision.startsWith(revision));
   return new Set(matches.map(item => item.revision)).size === 1 ? matches[0] : undefined;
@@ -50,11 +52,13 @@ function hunks(lines: DiffLine[]) {
   return output;
 }
 
+export const executableChange = (file: FileComparison) => (file.equip?.mode ?? 0o644) & 0o111 ? "now executable" : "no longer executable";
+
 /** Readable unified-style diff between two complete folders. */
 export function formatDiff(before: SkillFile[], after: SkillFile[]) {
   return compareSkillFiles(before, after).flatMap(file => {
-    const status = file.status === "permissions" ? "executable status changed" : file.status;
+    const status = [...(file.contentChanged ? [file.status] : []), ...(file.modeChanged ? [executableChange(file)] : [])].join(", ");
     return [`=== ${file.path} (${status})`,
-      ...(file.binary ? ["Binary content differs."] : file.contentChanged ? hunks(diffLines(file.localText ?? "", file.equipText ?? "")) : [])];
+      ...(!file.contentChanged ? [] : file.binary ? ["Binary content differs."] : hunks(diffLines(file.localText ?? "", file.equipText ?? "")))];
   }).join("\n");
 }
