@@ -3,6 +3,7 @@ import { homedir, platform as hostPlatform } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { getAgentPathEnvironmentNames } from "../shared/upstream.ts";
 import { tryLock } from "./atomic.ts";
 
 const xml = (value: string) =>
@@ -47,22 +48,6 @@ export interface ServiceOptions {
   pathEnvironmentNames?: string[];
 }
 
-async function upstreamPathEnvironmentNames(skillsRoot: string) {
-  const source = await readFile(join(skillsRoot, "dist/cli.mjs"), "utf8");
-  const start = source.indexOf("const home = homedir();");
-  const end = source.indexOf("const agents = {", start);
-  if (start < 0 || end < 0)
-    throw new Error(
-      "Installed skills runtime changed its agent path definitions; refusing to create an incomplete background service",
-    );
-  const names = new Set(["XDG_CONFIG_HOME"]);
-  for (const match of source
-    .slice(start, end)
-    .matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g))
-    names.add(match[1]);
-  return [...names];
-}
-
 export async function serviceDefinition(
   command: string,
   equipHome: string,
@@ -85,7 +70,7 @@ export async function serviceDefinition(
       : join(equipHome, "runtime/node_modules/skills"));
   const pathEnvironmentNames =
     options.pathEnvironmentNames ??
-    (await upstreamPathEnvironmentNames(skillsRoot));
+    (await getAgentPathEnvironmentNames(skillsRoot, home, environment));
   const optionalEnvironment = [
     ["EQUIP_AGENT_HOME", environment.EQUIP_AGENT_HOME],
     ["EQUIP_TARGET", environment.EQUIP_TARGET],
@@ -314,7 +299,8 @@ export async function serviceRemoval(
   server: string,
   options: ServiceOptions = {},
 ) {
-  const definition = await serviceDefinition(command, equipHome, server, options);
+  // Removal needs only the label and path, so it works whatever state the runtime is in.
+  const definition = await serviceDefinition(command, equipHome, server, { ...options, pathEnvironmentNames: [] });
   if (definition.os === "darwin")
     return {
       paths: [definition.path],

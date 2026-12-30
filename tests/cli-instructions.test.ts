@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fsPromises, { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile, lstat, readlink, realpath } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { discoverInstructionLocations, supportedInstructionLocations, syncLocalInstructions, synchronizeInstructions } from '../cli/instructions.ts';
 import { acquireLock } from '../cli/atomic.ts';
@@ -415,6 +415,20 @@ test('one shared global revision is mirrored into every supported native filenam
  assert.equal(receipts.length,9);assert.ok(receipts.every(r=>r.status==='synchronized'&&r.revision===policy.revision));
  for(const location of locations) assert.equal(await readFile(location.path,'utf8'),'One global policy\n');
  assert.equal(await readFile(join(project,'AGENTS.md'),'utf8'),'Project-specific context\n');
+});
+
+test('agents that read the shared skills folder keep instructions in their own configuration folder',async t=>{
+ const {root}=await fixture(t);const shared=join(root,'.agents/skills');
+ const agents=['gemini-cli','github-copilot','opencode','qwen-code','mistral-vibe','windsurf'];
+ const targets=[...agents.map(id=>({id,path:shared})),{id:'antigravity',path:join(root,'.gemini/config/skills')}];
+ const found=async(environment:Record<string,string>)=>Object.fromEntries((await discoverInstructionLocations(targets,{home:root,environment}))
+  .map(location=>[location.agent,relative(root,location.path).split(sep).join('/')]));
+ assert.deepEqual(await found({}),{
+  'gemini-cli':'.gemini/GEMINI.md','github-copilot':'.copilot/copilot-instructions.md','opencode':'.config/opencode/AGENTS.md',
+  'qwen-code':'.qwen/QWEN.md','mistral-vibe':'.vibe/AGENTS.md','windsurf':'.codeium/windsurf/memories/global_rules.md','antigravity':'.gemini/GEMINI.md',
+ });
+ const custom=await found({XDG_CONFIG_HOME:join(root,'xdg'),QWEN_HOME:'~/qwen',VIBE_HOME:join(root,'vibe')});
+ assert.equal(custom.opencode,'xdg/opencode/AGENTS.md');assert.equal(custom['qwen-code'],'qwen/QWEN.md');assert.equal(custom['mistral-vibe'],'vibe/AGENTS.md');
 });
 
 test('native instruction limits report an unavailable destination without a failed receipt', () => {

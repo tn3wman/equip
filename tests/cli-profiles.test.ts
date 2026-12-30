@@ -55,18 +55,11 @@ test("profile discovery finds conventional and suffixed agent homes", async () =
       },
       {
         id: "codex",
-        globalPath: join(home, ".codex/skills"),
+        globalPath: join(home, ".agents/skills"),
         profile: undefined,
         aliases: [
-          { profile: "default", path: join(home, ".codex/skills") },
-        ],
-      },
-      {
-        id: "codex",
-        globalPath: join(home, ".codex_purse/skills"),
-        profile: "purse",
-        aliases: [
-          { profile: "purse", path: join(home, ".codex_purse/skills") },
+          { profile: "default", path: join(home, ".agents/skills") },
+          { profile: "purse", path: join(home, ".agents/skills") },
         ],
       },
     ],
@@ -84,17 +77,17 @@ test("profile discovery finds conventional and suffixed agent homes", async () =
 
 test("linked skill roots stay one physical target with every configuration alias", async () => {
   const home = await mkdtemp(join(tmpdir(), "equip-profiles-"));
-  const primary = join(home, ".codex_purse");
+  const primary = join(home, ".claude_purse");
   await mkdir(join(primary, "skills"), { recursive: true });
-  await mkdir(join(home, ".codex"));
-  await mkdir(join(home, ".codex_nova"));
-  await symlink(join(primary, "skills"), join(home, ".codex/skills"));
-  await symlink(join(primary, "skills"), join(home, ".codex_nova/skills"));
+  await mkdir(join(home, ".claude"));
+  await mkdir(join(home, ".claude_nova"));
+  await symlink(join(primary, "skills"), join(home, ".claude/skills"));
+  await symlink(join(primary, "skills"), join(home, ".claude_nova/skills"));
 
   const profiles = (await discoverAgentProfiles({
     home,
-    environment: { CODEX_HOME: primary },
-  })).filter((profile) => profile.id === "codex");
+    environment: { CLAUDE_CONFIG_DIR: primary },
+  })).filter((profile) => profile.id === "claude-code");
   assert.deepEqual(
     profiles.map(({ globalPath, profile, aliases }) => ({
       globalPath,
@@ -107,8 +100,8 @@ test("linked skill roots stay one physical target with every configuration alias
         profile: undefined,
         aliases: [
           { profile: "purse", path: join(primary, "skills") },
-          { profile: "default", path: join(home, ".codex/skills") },
-          { profile: "nova", path: join(home, ".codex_nova/skills") },
+          { profile: "default", path: join(home, ".claude/skills") },
+          { profile: "nova", path: join(home, ".claude_nova/skills") },
         ],
       },
     ],
@@ -140,21 +133,21 @@ test("profile discovery preserves non-profile upstream path overrides", async ()
   });
   assert.equal(
     profiles.find((profile) => profile.id === "opencode")?.globalPath,
-    join(xdg, "opencode/skills"),
+    join(home, ".agents/skills"),
   );
   assert.equal(
     profiles.find((profile) => profile.id === "mistral-vibe")?.globalPath,
-    join(vibe, "skills"),
+    join(home, ".agents/skills"),
   );
   assert.equal(profiles.find((profile) => profile.id === "opencode")?.detection, "configuration");
-  assert.equal(profiles.find((profile) => profile.id === "opencode")?.detectionPath, join(xdg, "opencode/skills"));
+  assert.equal(profiles.find((profile) => profile.id === "opencode")?.detectionPath, join(home, ".agents/skills"));
 });
 
 test("enabled T3 provider homes outside conventional prefixes are discovered", async () => {
   const home = await mkdtemp(join(tmpdir(), "equip-profiles-"));
-  const customCodex = await mkdtemp(join(tmpdir(), "equip-t3-codex-"));
+  const customClaude = await mkdtemp(join(tmpdir(), "equip-t3-custom-"));
   const disabledClaude = await mkdtemp(join(tmpdir(), "equip-t3-claude-"));
-  await mkdir(join(customCodex, "skills"));
+  await mkdir(join(customClaude, "skills"));
   await mkdir(join(disabledClaude, "skills"));
   const settings = join(home, "t3-settings.json");
   await writeFile(
@@ -162,10 +155,10 @@ test("enabled T3 provider homes outside conventional prefixes are discovered", a
     JSON.stringify({
       providerInstances: {
         custom: {
-          driver: "codex",
+          driver: "claudeAgent",
           enabled: true,
           displayName: "Client Work",
-          config: { homePath: customCodex, ignoredCredential: "not-read" },
+          config: { homePath: customClaude, ignoredCredential: "not-read" },
         },
         disabled: {
           driver: "claudeAgent",
@@ -189,12 +182,12 @@ test("enabled T3 provider homes outside conventional prefixes are discovered", a
     t3SettingsPath: settings,
   });
   const custom = profiles.find(
-    (profile) => profile.globalPath === join(customCodex, "skills"),
+    (profile) => profile.globalPath === join(customClaude, "skills"),
   );
-  assert.equal(custom?.id, "codex");
+  assert.equal(custom?.id, "claude-code");
   assert.equal(custom?.profile, "Client Work");
   assert.deepEqual(custom?.aliases, [
-    { profile: "Client Work", path: join(customCodex, "skills") },
+    { profile: "Client Work", path: join(customClaude, "skills") },
   ]);
   assert.ok(
     !profiles.some(
@@ -205,11 +198,11 @@ test("enabled T3 provider homes outside conventional prefixes are discovered", a
 
 test("a deleted profile is absent on the next scan and its clean ledger entry is removed", async () => {
   const home = await mkdtemp(join(tmpdir(), "equip-profiles-"));
-  const profileHome = join(home, ".codex_nova");
+  const profileHome = join(home, ".claude_nova");
   const state = join(home, "state");
   await mkdir(profileHome);
   const discovered = (await discoverAgentProfiles({ home, environment: {} }))
-    .filter((profile) => profile.id === "codex")
+    .filter((profile) => profile.id === "claude-code")
     .map(({ id, globalPath: path, profile }) => ({ id, path, profile }));
   await synchronize(
     {
@@ -249,7 +242,7 @@ test("a deleted profile is absent on the next scan and its clean ledger entry is
 
   await rm(profileHome, { recursive: true });
   const rescanned = (await discoverAgentProfiles({ home, environment: {} }))
-    .filter((profile) => profile.id === "codex")
+    .filter((profile) => profile.id === "claude-code")
     .map(({ id, globalPath: path, profile }) => ({ id, path, profile }));
   const receipts = await synchronize(
     { generation: 2, resolutions: {}, skills: [] },
@@ -282,9 +275,9 @@ test("T3 custom data home, default enablement, and provider environment homes dr
   const options={home,environment:{T3CODE_HOME:"~/t3 custom"}};
   const configs = await discoverConfigurationRoots(options);
   const profiles = await discoverAgentProfiles(options);
-  for (const [id,root] of [["codex","codex-env"],["claude-code","claude-env"],["claude-code","claude-config"]]) {
+  for (const [id,root,skills] of [["codex","codex-env",".agents/skills"],["claude-code","claude-env","claude-env/skills"],["claude-code","claude-config","claude-config/skills"]]) {
     assert.ok(configs.some(c=>c.id===id&&c.root===join(home,root)), root+" instructions");
-    assert.ok(profiles.some(c=>c.id===id&&c.globalPath===join(home,root,"skills")),root+" skills");
+    assert.ok(profiles.some(c=>c.id===id&&c.globalPath===join(home,skills)),root+" skills");
   }
   for (const root of ["ignored-env","disabled"]) assert.ok(!configs.some(c=>c.root===join(home,root)));
   const override=join(home,"override.json");await writeFile(override,'{}');
@@ -310,7 +303,7 @@ test("T3 Codex shared and effective shadow homes get distinct instruction identi
   for(const root of [shared,shadow]) assert.equal(await readFile(join(root,"AGENTS.md"),"utf8"),files[0].content);
   assert.equal(Object.keys(JSON.parse(await readFile(join(state,"instructions-ledger.json"),"utf8")).installs).length,2);
   const profiles=(await discoverAgentProfiles(options)).filter(p=>p.id==='codex');
-  assert.equal(profiles.length,1);assert.deepEqual(profiles[0].aliases?.map(a=>a.path),[join(shared,'skills'),join(shadow,'skills')]);
+  assert.equal(profiles.length,1);assert.deepEqual(profiles[0].aliases?.map(a=>a.profile),['Work','Work (shadow)']);
 });
 
 
@@ -325,6 +318,7 @@ test("empty T3 environment home overrides retain native defaults alongside worke
   const roots=await discoverConfigurationRoots(options),profiles=await discoverAgentProfiles(options);
   for(const root of ['.codex','.claude','worker-code','worker-chat']) {
     assert.ok(roots.some(r=>r.root===join(home,root)));
-    assert.ok(profiles.some(p=>p.globalPath===join(home,root,'skills')));
+    const skills=root.includes('code')||root==='.codex'?'.agents/skills':join(root,'skills');
+    assert.ok(profiles.some(p=>p.globalPath===join(home,skills)));
   }
 });

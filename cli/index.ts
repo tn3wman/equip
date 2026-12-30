@@ -14,6 +14,7 @@ import type {
 import {
   getCompatibility,
   getDetectedAgents,
+  getSkillsVersion,
   resolveSkill,
 } from "../shared/upstream.ts";
 import { enableService, serviceDefinition, serviceRemoval, upgradeRecordedService, withServiceLock, writeService, type ServiceRecord } from "./service.ts";
@@ -170,10 +171,10 @@ async function postReceipts(
   await flushReceipts(s, base);
 }
 async function targetsFromFlags(): Promise<AgentTarget[]> {
-  const compatibility = await getCompatibility(agentHome);
-  const detected = agentHome
-    ? await getDetectedAgents(agentHome)
-    : await discoverAgentProfiles();
+  const [compatibility, detected] = await Promise.all([
+    getCompatibility(agentHome),
+    agentHome ? getDetectedAgents(agentHome) : discoverAgentProfiles(),
+  ]);
   const ids = (option("--agents") || agentOption())?.split(",").filter(Boolean);
   const project = option("--project");
   const profile = option("--profile");
@@ -295,11 +296,12 @@ async function maybeUpdate(s: State) {
   if (!response.ok)
     throw new Error(`CLI update check failed: ${response.status}`);
   const manifest = verifyReleaseManifest(await response.json(), base);
-  const compatibility = await getCompatibility(agentHome);
+  // Reads only the version, so a runtime this CLI cannot bind is still replaced.
+  const skillsVersion = await getSkillsVersion();
   const executable = resolve(process.argv[1]);
   const current = await readFile(executable);
   const artifactChanged = createHash("sha256").update(current).digest("hex") !== manifest.sha256;
-  verifyReleaseUpgrade(manifest, CLI_RELEASE_VERSION, compatibility.version, artifactChanged);
+  verifyReleaseUpgrade(manifest, CLI_RELEASE_VERSION, skillsVersion, artifactChanged);
   let changed = false;
   let nextExecutable: Buffer | undefined;
   if (artifactChanged) {
@@ -312,7 +314,7 @@ async function maybeUpdate(s: State) {
     verifyArtifact(data, manifest.sha256);
     nextExecutable = data;
   }
-  const stagedSkills = manifest.skillsVersion !== compatibility.version
+  const stagedSkills = manifest.skillsVersion !== skillsVersion
     ? await stageSkillsRuntime(manifest)
     : undefined;
   const replaceCli = async () => {

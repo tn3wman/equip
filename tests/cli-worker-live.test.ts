@@ -125,6 +125,7 @@ test("a rejected worker update stays visible without blocking skill installation
     "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
     "-keyout", certificateKey, "-out", certificate,
   ]);
+  const skillsPackage = JSON.parse(await readFile(resolve("node_modules/skills/package.json"), "utf8"));
   let validArtifact = false;
   let manifestRequests = 0;
   const secureProxy = createSecureServer({
@@ -138,7 +139,7 @@ test("a rejected worker update stays visible without blocking skill installation
         schema: 1 as const,
         version: CLI_RELEASE_VERSION,
         node: ">=22.20.0",
-        skillsVersion: "1.7.0",
+        skillsVersion: skillsPackage.version,
         skillsIntegrity: `sha512-${Buffer.alloc(64, 4).toString("base64")}`,
         sha256: validArtifact
           ? createHash("sha256").update(await readFile(bundle)).digest("hex")
