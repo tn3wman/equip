@@ -37,10 +37,10 @@ If a CLI update fails, `equip status` reports `lastUpdateError`. Skills continue
 These apps read skills from your Claude account, not from your computer. Equip can keep a plugin there current through a private GitHub repository:
 
 1. Create an empty private repository.
-2. On one computer that stays on and can push to it with Git, run `equip claude publish <owner/repo>`. Every enabled skill goes into one plugin, and later syncs push only when a skill changes. Before each push, Equip checks that the repository can't be seen without signing in, and stops if it can.
+2. On one computer that stays on and can push to it with Git, run `equip claude publish <owner/repo>`. Every enabled skill goes into one plugin, and later syncs push only when a skill changes. Equip writes only `.claude-plugin/marketplace.json` and `plugins/equip`, and refuses a repository where either belongs to something else. Before each push, Equip checks that the repository can't be seen without signing in, and stops if it can.
 3. In Claude, open [Plugins](https://claude.ai/customize/plugins), choose **Add > Add marketplace**, pick the repository, keep **Sync automatically** on, and add the **equip** plugin.
 
-`equip claude status` shows the last published commit. To see whether Claude has it, compare that with the commit under **Add > Manage marketplaces**. If Claude stays behind, choose **Check for updates** there, and review any permission request from the Claude app in your [GitHub settings](https://github.com/settings/installations). `equip claude stop` ends publishing.
+`equip claude status` shows the last published commit. To see whether Claude has it, compare that with the commit under **Add > Manage marketplaces**. If Claude stays behind, choose **Check for updates** there, and review any permission request from the Claude app in your [GitHub settings](https://github.com/settings/installations). `equip claude stop` ends publishing. After connecting that computer to Equip again, repeat `equip claude publish <owner/repo>`.
 
 Claude Code can load account plugins too, which would list each skill twice on a computer that Equip already syncs. If that happens, run `claude plugin disable equip@synced` there.
 

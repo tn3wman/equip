@@ -189,7 +189,7 @@ function differs(
 ) {
   return !sameInstalledFileHashes(current, owned);
 }
-export async function writeFiles(root: string, files: SkillFile[]) {
+async function writeFiles(root: string, files: SkillFile[]) {
   for (const file of files) {
     const dest = safePath(root, file.path);
     const data = Buffer.from(

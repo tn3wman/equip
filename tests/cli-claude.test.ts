@@ -1,34 +1,44 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { claudePlugin, claudeRepository, publishClaudePlugin, saveClaudePlugin, type GitHub } from "../cli/claude.ts";
+import { chooseClaudeRepository, claudePluginStatus, claudeRepository, isGitHubAddress, publishClaudePlugin, stopClaudePlugin, type GitHub } from "../cli/claude.ts";
 import type { DesiredState, SkillFile } from "../shared/types.ts";
 
-const repository = "owner/skills";
+const repository = "owner/skills", deviceId = "device-1";
 const skill = (name: string, revision: string, files: SkillFile[] = []) => ({
   name, revision, files: [{ path: "SKILL.md", content: `---\nname: ${name}\n---\n${revision}\n` }, ...files],
 });
 const desired = (...skills: ReturnType<typeof skill>[]) => ({ generation: 1, skills, resolutions: {} }) as unknown as DesiredState;
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, branch = "main") {
   const root = await mkdtemp(join(tmpdir(), "equip-claude-test-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const home = join(root, "home"), remote = join(root, "remote.git");
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  git("init", "--quiet", "--bare", "--initial-branch=main", remote);
+  const home = join(root, "home"), remote = join(root, "remote.git"), config = join(root, "gitconfig");
+  // The computer running the tests has Git settings of its own.
+  const before = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+  await writeFile(config, "");
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" });
+  t.after(async () => {
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    await rm(root, { recursive: true, force: true });
+  });
+  const bytes = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.test", ...args], { stdio: ["ignore", "pipe", "ignore"] });
+  const git = (...args: string[]) => bytes(...args).toString("utf8").trim();
+  const bare = (path: string) => git("init", "--quiet", "--bare", `--initial-branch=${branch}`, path);
+  const commits = (path = remote) => { try { return Number(git("-C", path, "rev-list", "--count", "--all")); } catch { return 0; } };
+  bare(remote);
   const visits = { count: 0, status: 404 };
   const from: GitHub = { anonymousStatus: async () => { visits.count++; return visits.status; }, remote: () => remote };
-  await saveClaudePlugin(home, { repository });
+  await chooseClaudeRepository(home, { repository, deviceId });
   return {
-    root, home, visits, from,
-    publish: (state: DesiredState) => publishClaudePlugin(home, state, from),
-    commits: () => { try { return Number(git("-C", remote, "rev-list", "--count", "main")); } catch { return 0; } },
-    files: () => git("-C", remote, "ls-tree", "-r", "--name-only", "main").split("\n"),
-    show: (path: string) => git("-C", remote, "show", `main:${path}`),
-    mode: (path: string) => git("-C", remote, "ls-tree", "main", path).split(" ")[0],
+    root, home, remote, config, visits, from, bare, commits,
+    publish: (state: DesiredState, device = deviceId) => publishClaudePlugin(home, device, state, from),
+    files: () => git("-C", remote, "ls-tree", "-r", "--name-only", branch).split("\n"),
+    show: (path: string) => git("-C", remote, "show", `${branch}:${path}`),
+    blob: (path: string) => bytes("-C", remote, "cat-file", "blob", `${branch}:${path}`),
+    mode: (path: string) => git("-C", remote, "ls-tree", branch, path).split(" ")[0],
     /** Commits files someone else put in the repository. */
     seed: async (write: (work: string) => Promise<void>) => {
       const work = join(root, "seed");
@@ -36,26 +46,32 @@ async function setup(t: TestContext) {
       await write(work);
       git("-C", work, "add", "--all");
       git("-C", work, "commit", "--quiet", "--message", "seed");
-      git("-C", work, "push", "--quiet", "origin", "HEAD:main");
+      git("-C", work, "push", "--quiet", "origin", `HEAD:${branch}`);
     },
   };
 }
 
 test("the enabled skills become one plugin, and only a change contacts GitHub again", async t => {
   const f = await setup(t);
-  await f.seed(work => writeFile(join(work, "README.md"), "mine\n"));
+  await f.seed(async work => {
+    await writeFile(join(work, "README.md"), "mine\n");
+    await writeFile(join(work, ".gitattributes"), "* text eol=lf\n");
+  });
   const alpha = skill("alpha", "1", [
+    { path: ".gitattributes", content: "* text\n" },
     { path: ".gitignore", content: "data/\n" },
     { path: "data/kept.bin", content: Buffer.from([0, 255, 13, 10]).toString("base64"), encoding: "base64" },
     { path: "scripts/run.sh", content: "#!/bin/sh\r\n", mode: 0o755 },
   ]);
   assert.equal(await f.publish(desired(alpha, skill("beta", "1"))), undefined);
   assert.deepEqual(f.files(), [
-    ".claude-plugin/marketplace.json", "README.md", "plugins/equip/.claude-plugin/plugin.json",
-    "plugins/equip/skills/alpha/.gitignore", "plugins/equip/skills/alpha/SKILL.md",
+    ".claude-plugin/marketplace.json", ".gitattributes", "README.md", "plugins/equip/.claude-plugin/plugin.json",
+    "plugins/equip/skills/alpha/.gitattributes", "plugins/equip/skills/alpha/.gitignore", "plugins/equip/skills/alpha/SKILL.md",
     "plugins/equip/skills/alpha/data/kept.bin", "plugins/equip/skills/alpha/scripts/run.sh",
     "plugins/equip/skills/beta/SKILL.md",
   ]);
+  assert.deepEqual(f.blob("plugins/equip/skills/alpha/data/kept.bin"), Buffer.from([0, 255, 13, 10]));
+  assert.deepEqual(f.blob("plugins/equip/skills/alpha/scripts/run.sh"), Buffer.from("#!/bin/sh\r\n"));
   assert.equal(f.mode("plugins/equip/skills/alpha/scripts/run.sh"), "100755");
   assert.equal(f.mode("plugins/equip/skills/alpha/SKILL.md"), "100644");
   assert.deepEqual(JSON.parse(f.show(".claude-plugin/marketplace.json")).plugins.map((p: any) => [p.name, p.source]), [["equip", "./plugins/equip"]]);
@@ -78,12 +94,13 @@ test("nothing is pushed unless GitHub confirms strangers can't see the repositor
   for (const [status, reason] of [[200, /is public/], [403, /could not confirm/]] as const) {
     f.visits.status = status;
     assert.match(await f.publish(state) ?? "", reason);
-    assert.match((await claudePlugin(f.home))?.error ?? "", reason);
+    assert.match((await claudePluginStatus(f.home)).error ?? "", reason);
     assert.equal(f.commits(), 0);
+    await chooseClaudeRepository(f.home, { repository, deviceId });
   }
   f.visits.status = 404;
   assert.equal(await f.publish(state), undefined);
-  assert.equal((await claudePlugin(f.home))?.error, undefined);
+  assert.equal((await claudePluginStatus(f.home)).error, undefined);
   assert.equal(f.commits(), 1);
 
   // Made public later: the next change stays here.
@@ -92,37 +109,182 @@ test("nothing is pushed unless GitHub confirms strangers can't see the repositor
   assert.equal(f.commits(), 1);
 });
 
-test("a repository that holds someone else's marketplace is left alone", async t => {
+const folder = async (work: string, path: string, files: Record<string, string>) => {
+  await mkdir(join(work, path), { recursive: true });
+  for (const [name, content] of Object.entries(files)) await writeFile(join(work, path, name), content);
+};
+const marketplace = (name: string, ...sources: string[]) => JSON.stringify({ name, plugins: sources.map(source => ({ name: "x", source })) });
+const occupied: Array<[string, (work: string) => Promise<unknown>]> = [
+  ["another marketplace", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("theirs", "./plugins/equip") })],
+  ["a marketplace with the same name", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./elsewhere") })],
+  ["a second plugin in the marketplace", work => folder(work, ".claude-plugin", { "marketplace.json": marketplace("equip-skills", "./plugins/equip", "./plugins/theirs") })],
+  ["an unreadable marketplace", work => folder(work, ".claude-plugin", { "marketplace.json": "{" })],
+  ["a marketplace that isn't an object", work => folder(work, ".claude-plugin", { "marketplace.json": "null" })],
+  ["a folder where the marketplace file goes", work => folder(work, ".claude-plugin/marketplace.json", { "theirs.txt": "x" })],
+  ["its own equip plugin", work => folder(work, "plugins/equip", { "theirs.txt": "x" })],
+  ["a file named plugins", work => writeFile(join(work, "plugins"), "x")],
+  ["a file named .claude-plugin", work => writeFile(join(work, ".claude-plugin"), "x")],
+  ...process.platform === "win32" ? [] : [["a link named plugins", work => symlink("elsewhere", join(work, "plugins"))] as [string, (work: string) => Promise<unknown>]],
+];
+for (const [what, write] of occupied) test(`a repository that already has ${what} is left alone`, async t => {
   const f = await setup(t);
-  await f.seed(async work => {
-    await mkdir(join(work, ".claude-plugin"));
-    await writeFile(join(work, ".claude-plugin", "marketplace.json"), '{"name":"theirs"}');
-  });
-  assert.match(await f.publish(desired(skill("alpha", "1"))) ?? "", /already holds another plugin marketplace/);
+  await f.seed(async work => { await write(work); });
+  const before = f.files();
+  assert.match(await f.publish(desired(skill("alpha", "1"))) ?? "", /already has its own/);
   assert.equal(f.commits(), 1);
+  assert.deepEqual(f.files(), before);
 });
 
-test("a link inside the repository can't move the written files outside it", { skip: process.platform === "win32" }, async t => {
+test("other files beside Equip's own are kept", async t => {
   const f = await setup(t);
-  const outside = join(f.root, "outside");
-  await mkdir(outside);
-  await f.seed(work => symlink(outside, join(work, "plugins")));
+  await f.seed(async work => {
+    await folder(work, ".claude-plugin", { "notes.md": "theirs" });
+    await folder(work, "plugins/theirs", { "file.txt": "theirs" });
+  });
+  for (const revision of ["1", "2"]) {
+    assert.equal(await f.publish(desired(skill("alpha", revision))), undefined);
+    assert.equal(f.show(".claude-plugin/notes.md"), "theirs");
+    assert.equal(f.show("plugins/theirs/file.txt"), "theirs");
+  }
+});
+
+test("Git settings can't send the push to another repository", async t => {
+  const f = await setup(t);
+  const other = join(f.root, "other.git");
+  f.bare(other);
+  const slashes = (path: string) => path.replaceAll("\\", "/");
+  const from = { ...f.from, remote: () => slashes(f.remote) };
+  await writeFile(f.config, `[url "${slashes(other)}"]\n\tpushInsteadOf = ${slashes(f.remote)}\n`);
+  assert.match(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "1")), from) ?? "", /to another address/);
+  assert.equal(f.commits(other), 0);
+  assert.equal(f.commits(), 0);
+
+  for (const url of ["https://github.com/Owner/skills.git", "https://me@github.com/owner/skills", "git@github.com:owner/skills.git", "ssh://git@github.com/owner/skills.git", "ssh://git@ssh.github.com:443/owner/skills.git"])
+    assert.ok(isGitHubAddress(url, repository), url);
+  for (const url of ["https://github.com/owner/skills-public.git", "https://github.com/x/owner/skills", "https://github.com.example.test/owner/skills", "https://example.test/github.com/owner/skills", "git@example.test:owner/skills.git", "git@github.com:other/skills.git"])
+    assert.ok(!isGitHubAddress(url, repository), url);
+});
+
+test("a computer connected again publishes nothing until it is asked again", async t => {
+  const f = await setup(t);
+  const state = desired(skill("alpha", "1"));
+  assert.equal(await f.publish(state), undefined);
+  for (const again of [state, desired(skill("alpha", "2"))]) {
+    assert.match(await f.publish(again, "device-2") ?? "", /was connected again/);
+    assert.match((await claudePluginStatus(f.home)).error ?? "", /was connected again/);
+  }
+  assert.equal(f.commits(), 1);
+  await chooseClaudeRepository(f.home, { repository, deviceId: "device-2" });
+  assert.equal(await f.publish(desired(skill("alpha", "2")), "device-2"), undefined);
+  assert.equal(f.commits(), 2);
+});
+
+const unsafe: Array<[string, string]> = [
+  ["alpha", "../../../../.claude-plugin/marketplace.json"], ["../../../.claude-plugin", "marketplace.json"], ["..", "x"], ["alpha/beta", "x"],
+  ["alpha", "/x"], ["alpha", "a//x"], ["alpha", "./x"], ["alpha", "..\\x"], ["alpha", "sub/.git/HEAD"], ["alpha", "sub/.GIT"],
+];
+test("a file that would leave its skill's folder, or that Git reserves, is named and nothing is pushed", async t => {
+  const f = await setup(t);
+  for (const [name, path] of unsafe) {
+    await chooseClaudeRepository(f.home, { repository, deviceId });
+    assert.match(await f.publish(desired({ name, revision: "1", files: [{ path, content: "x" }] }, skill("beta", "1"))) ?? "", /has a file that can't be published/, `${name} ${path}`);
+  }
+  assert.equal(f.commits(), 0);
+  await chooseClaudeRepository(f.home, { repository, deviceId });
+  assert.equal(await f.publish(desired(skill("alpha", "1", [{ path: ".github/..notes/.gitignore", content: "x" }]))), undefined);
+  assert.ok(f.files().includes("plugins/equip/skills/alpha/.github/..notes/.gitignore"));
+});
+
+test("a failure waits before asking GitHub again, and choosing the repository retries at once", async t => {
+  const f = await setup(t);
+  const state = desired(skill("alpha", "1"));
+  f.visits.status = 403;
+  const first = await f.publish(state);
+  f.visits.status = 404;
+  assert.equal(await f.publish(state), first);
+  assert.equal(f.visits.count, 1);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 11 * 60_000 });
+  assert.equal(await f.publish(state), undefined);
+  assert.equal(f.visits.count, 2);
+  t.mock.timers.reset();
+
+  f.visits.status = 403;
+  assert.match(await f.publish(desired(skill("alpha", "2"))) ?? "", /could not confirm/);
+  f.visits.status = 404;
+  await chooseClaudeRepository(f.home, { repository, deviceId });
+  assert.equal(await f.publish(desired(skill("alpha", "2"))), undefined);
+});
+
+test("a failed first publish can go back to the earlier choice, but not past a stop", async t => {
+  const f = await setup(t);
+  const undo = await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId });
+  await undo();
+  assert.equal((await claudePluginStatus(f.home)).repository, repository);
+
+  const late = await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId });
+  await stopClaudePlugin(f.home);
+  await late();
+  assert.equal((await claudePluginStatus(f.home)).repository, null);
+
+  await (await chooseClaudeRepository(f.home, { repository: "owner/typo", deviceId }))();
+  assert.equal((await claudePluginStatus(f.home)).repository, null);
+});
+
+test("two skills with one name are refused instead of mixed", async t => {
+  const f = await setup(t);
+  assert.match(await f.publish(desired(skill("alpha", "1"), skill("beta", "1"), skill("alpha", "2"))) ?? "", /two enabled skills are named alpha/);
+  assert.equal(f.commits(), 0);
+});
+
+test("the repository's own default branch is used", async t => {
+  const f = await setup(t, "trunk");
+  await f.seed(work => writeFile(join(work, "README.md"), "mine\n"));
   assert.equal(await f.publish(desired(skill("alpha", "1"))), undefined);
-  assert.deepEqual(await readdir(outside), []);
   assert.ok(f.files().includes("plugins/equip/skills/alpha/SKILL.md"));
+  assert.equal(f.show("README.md"), "mine");
+});
+
+test("choosing the repository again adds no commit when it is already current", async t => {
+  const f = await setup(t);
+  const state = desired(skill("alpha", "1"));
+  await f.publish(state);
+  const { commit } = await claudePluginStatus(f.home);
+  await chooseClaudeRepository(f.home, { repository, deviceId });
+  assert.equal(await f.publish(state), undefined);
+  assert.equal(f.commits(), 1);
+  assert.equal((await claudePluginStatus(f.home)).commit, commit);
 });
 
 test("stopping during a push stays stopped, and a failed push is tried again", async t => {
   const f = await setup(t);
   const state = desired(skill("alpha", "1"));
   const broken = { ...f.from, remote: () => join(f.root, "absent.git") };
-  assert.match(await publishClaudePlugin(f.home, state, broken) ?? "", /git clone failed for owner\/skills/);
+  assert.match(await publishClaudePlugin(f.home, deviceId, state, broken) ?? "", /git ls-remote failed for owner\/skills/);
+  await chooseClaudeRepository(f.home, { repository, deviceId });
   assert.equal(await f.publish(state), undefined);
   assert.equal(f.commits(), 1);
 
-  const stopping = { ...f.from, anonymousStatus: async () => { await saveClaudePlugin(f.home, undefined); return 404; } };
-  await publishClaudePlugin(f.home, desired(skill("alpha", "2")), stopping);
-  assert.equal(await claudePlugin(f.home), undefined);
+  const stopping = { ...f.from, anonymousStatus: async () => { await stopClaudePlugin(f.home); return 404; } };
+  await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), stopping);
+  assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
+  await chooseClaudeRepository(f.home, { repository, deviceId });
+  assert.equal(await publishClaudePlugin(f.home, deviceId, desired(skill("alpha", "2")), { ...stopping, remote: broken.remote }), undefined);
+  assert.deepEqual(await claudePluginStatus(f.home), { repository: null });
+  const commits = f.commits();
+  assert.equal(await f.publish(desired(skill("alpha", "3"))), undefined);
+  assert.equal(f.commits(), commits);
+});
+
+test("damaged saved files neither break a sync nor prevent a stop", async t => {
+  const f = await setup(t);
+  const state = desired(skill("alpha", "1"));
+  await writeFile(join(f.home, "claude-plugin-result.json"), "{");
+  assert.equal(await f.publish(state), undefined);
+  assert.equal(f.commits(), 1);
+  await writeFile(join(f.home, "claude-plugin.json"), "{");
+  assert.match(await f.publish(state) ?? "", /^Claude apps plugin: /);
+  await stopClaudePlugin(f.home);
+  assert.equal(await f.publish(state), undefined);
 });
 
 test("a repository is named as owner/repo or its GitHub address", () => {
