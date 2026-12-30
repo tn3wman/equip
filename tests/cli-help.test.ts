@@ -44,7 +44,7 @@ test("help prints usage and exits 0 before reading state or touching the network
     const result = await cli(args);
     assert.equal(result.code, 0, `${args.join(" ")}: ${result.stderr}`);
     assert.match(result.stdout, /^Usage: equip <command>/, args.join(" "));
-    for (const command of ["connect", "sync", "tidy", "status", "local add", "library", "profile", "project", "disconnect", "improve", "compatibility", "worker", "bootstrap"])
+    for (const command of ["connect", "sync", "tidy", "status", "local add", "claude publish", "claude stop", "library", "profile", "project", "disconnect", "improve", "compatibility", "worker", "bootstrap"])
       assert.ok(result.stdout.includes(`  ${command}`), `${args.join(" ")} lists ${command}`);
   }
   const improve = await cli(["improve", "--help"]);
