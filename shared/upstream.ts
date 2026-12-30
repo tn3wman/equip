@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
@@ -22,9 +22,9 @@ import type { Skill, SkillFile } from "./types.ts";
 const exec = promisify(execFile);
 const localRequire = createRequire(join(process.cwd(), "package.json"));
 
-async function selectedPackage() {
-  const managed = process.env.EQUIP_SKILLS_ROOT
-    ? join(process.env.EQUIP_SKILLS_ROOT, "package.json")
+async function selectedPackage(skillsRoot = process.env.EQUIP_SKILLS_ROOT) {
+  const managed = skillsRoot
+    ? join(skillsRoot, "package.json")
     : process.env.EQUIP_HOME
       ? join(process.env.EQUIP_HOME, "runtime/node_modules/skills/package.json")
       : "";
@@ -35,7 +35,6 @@ async function selectedPackage() {
   return {
     packagePath,
     pkgRoot: dirname(packagePath),
-    packageRequire: createRequire(packagePath),
     version: pkg.version,
   };
 }
@@ -257,167 +256,221 @@ export async function checkSkill(
     : { revision: next.revision, files: next.files };
 }
 
-type UpstreamAgent = {
-  displayName: string;
-  skillsDir: string;
-  globalSkillsDir?: string;
-  detectInstalled(): Promise<boolean>;
-};
-const bindingPromises = new Map<
-  string,
-  Promise<{
-    version: string;
-    agents: Record<string, UpstreamAgent>;
-    detectInstalledAgents(): Promise<string[]>;
-    parseSource(input: string): unknown;
-  }>
->();
-
-// skills intentionally publishes no library API. This narrow adapter binds the tested 1.7.0 bundle so
-// compatibility and detection remain its source of truth. The signature/version guards fail loudly when
-// upstream changes; source installation still delegates to the supported executable above.
 export type UpstreamEnvironmentOverrides = Record<
   string,
   string | undefined
 >;
 
-function agentPathEnvironmentNames(source: string) {
-  const start = source.indexOf("const home = homedir();");
-  const end = source.indexOf("const agents = {", start);
-  if (start < 0 || end < 0)
-    throw new Error(
-      "Installed skills bundle signature changed (agent path definitions); refusing an incomplete environment binding",
-    );
-  const names = new Set(["XDG_CONFIG_HOME"]);
-  for (const match of source
-    .slice(start, end)
-    .matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g))
-    names.add(match[1]);
-  return [...names].sort();
+interface UpstreamAgent {
+  id: string;
+  name: string;
+  globalPath: string;
+  projectPath: string;
+}
+interface UpstreamBinding {
+  version: string;
+  agents: UpstreamAgent[];
+  detected: string[];
+  /** Environment variables this runtime consulted to locate and detect agents. */
+  environmentNames: string[];
+}
+type Upstream = Awaited<ReturnType<typeof selectedPackage>>;
+interface Inspection {
+  binding: Promise<UpstreamBinding>;
+  started: number;
+  running: boolean;
 }
 
-export async function getAgentPathEnvironmentNames() {
-  const upstream = await selectedPackage();
-  return agentPathEnvironmentNames(
-    await readFile(join(upstream.pkgRoot, "dist/cli.mjs"), "utf8"),
+// The skills library reads the home folder and environment of the process it runs
+// in, so each home is inspected in its own process. The variables it consults are
+// learned with none set, and only those are passed on: a setting that refers to
+// another variable can neither reveal that variable nor carry it into a service.
+const inspection = `const skills = await import(process.argv[1]);
+const read = new Set();
+process.env = new Proxy(process.env, {
+  get(environment, name) {
+    if (typeof name === "string") read.add(name);
+    return environment[name];
+  },
+});
+const { agents: detected } = await skills.detectAgents();
+const agents = skills.getSupportedAgents();
+process.stdout.write(JSON.stringify({
+  version: skills.version,
+  agents,
+  detected: detected.map((agent) => agent.id),
+  environmentNames: [...read].sort(),
+}));`;
+
+function pick(environment: UpstreamEnvironmentOverrides, names: string[]) {
+  return Object.fromEntries(
+    names.filter((name) => environment[name]).map((name) => [name, environment[name]]),
   );
 }
 
+// profiles.ts discovers these two by name. A release without them would look like
+// every Claude and Codex profile had been uninstalled, and remove its skills.
+const requiredAgents = ["claude-code", "codex"];
+const profileVariables = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
+function insideProject(path: unknown) {
+  return typeof path === "string" && !!path && !win32.isAbsolute(path) && !/^[A-Za-z]:/.test(path) &&
+    !path.split(/[/\\]/).includes("..");
+}
+
+function parseBinding(output: string, version: string): UpstreamBinding | undefined {
+  const text = (value: unknown): value is string => typeof value === "string" && !!value;
+  let value: any;
+  try { value = JSON.parse(output); } catch { return undefined; }
+  if (value?.version !== version || !Array.isArray(value.agents) ||
+      !Array.isArray(value.detected) || !Array.isArray(value.environmentNames)) return undefined;
+  const complete = value.agents.every((agent: any) =>
+    text(agent?.id) && text(agent.name) && insideProject(agent.projectSkillsDir) &&
+    (agent.globalSkillsDir === null || text(agent.globalSkillsDir)));
+  if (!complete) return undefined;
+  const agents: UpstreamAgent[] = value.agents.map((agent: any) => ({
+    id: agent.id,
+    name: agent.name,
+    globalPath: agent.globalSkillsDir ?? "",
+    projectPath: agent.projectSkillsDir,
+  }));
+  const known = new Map(agents.map((agent) => [agent.id, agent]));
+  if (known.size !== agents.length || !requiredAgents.every((id) => known.get(id)?.globalPath) ||
+      !value.detected.every((id: unknown) => known.has(id as string))) return undefined;
+  return { version, agents, detected: value.detected, environmentNames: value.environmentNames };
+}
+
+function signatureChanged(version: string, part: string) {
+  return new Error(
+    `skills ${version} bundle signature changed (${part}); refusing an incomplete compatibility binding`,
+  );
+}
+
+const inspections = new Map<string, Inspection>();
+const probes = new Map<string, Promise<string[]>>();
+let clock = 0;
+
+/** Agent definitions for one home. Definitions are reused; `fresh` detects installed agents again. */
 async function upstreamBinding(
-  home?: string,
-  environment?: UpstreamEnvironmentOverrides,
+  requestedHome?: string,
+  requestedEnvironment?: UpstreamEnvironmentOverrides,
+  { fresh = false }: { fresh?: boolean } = {},
 ) {
-  const scopedEnvironment = environment ?? (home ? {} : undefined);
+  const home = requestedHome ?? homedir();
+  // Another home never inherits this session's folder settings.
+  const environment = requestedEnvironment ?? (requestedHome ? {} : process.env);
+  const asked = ++clock;
   const upstream = await selectedPackage();
-  const cliPath = join(upstream.pkgRoot, "dist/cli.mjs");
-  const sourceBytes = await readFile(cliPath);
-  const upstreamPathVariables = agentPathEnvironmentNames(
-    sourceBytes.toString("utf8"),
-  );
-  const key = [
-    upstream.packagePath,
-    upstream.version,
-    createHash("sha256").update(sourceBytes).digest("hex"),
-    home ? resolve(home) : "<default>",
-    ...upstreamPathVariables.map(
-      (variable) => scopedEnvironment?.[variable] ?? "",
-    ),
-  ].join("\0");
-  const existing = bindingPromises.get(key);
-  if (existing) return existing;
-  const bindingPromise = (async () => {
-    let source = sourceBytes.toString("utf8");
-    const ending =
-      "main().finally(() => flushTelemetry().then(() => process.exit(process.exitCode ?? 0)));\nexport {};";
-    if (
-      !source.includes(ending) ||
-      !source.includes("async function detectInstalledAgents()") ||
-      !source.includes("const agents = {")
-    )
-      throw new Error(
-        `skills ${upstream.version} bundle signature changed; refusing an unsafe compatibility guess`,
-      );
-    const cliUrl = pathToFileURL(cliPath).href;
-    const base = pathToFileURL(`${dirname(cliPath)}/`).href;
-    source = source
-      .replace(/from "\.\//g, `from "${base}`)
-      .replaceAll("import.meta.url", JSON.stringify(cliUrl))
-      .replace(
-        'from "yaml"',
-        `from "${pathToFileURL(upstream.packageRequire.resolve("yaml")).href}"`,
-      )
-      .replace(
-        'from "tar"',
-        `from "${pathToFileURL(upstream.packageRequire.resolve("tar")).href}"`,
-      )
-      .replace(
-        "const home = homedir();",
-        `const home = ${JSON.stringify(home || "")} || homedir();`,
-      );
-    if (home) {
-      if (
-        !source.includes(
-          'const configHome = xdgConfig ?? join(home, ".config");',
-        )
-      )
-        throw new Error(
-          `skills ${upstream.version} XDG binding signature changed; refusing an unsafe isolated compatibility guess`,
-        );
-      source = source.replace(
-        'const configHome = xdgConfig ?? join(home, ".config");',
-        scopedEnvironment?.XDG_CONFIG_HOME
-          ? `const configHome = ${JSON.stringify(scopedEnvironment.XDG_CONFIG_HOME)};`
-          : 'const configHome = join(home, ".config");',
-      );
-    }
-    if (scopedEnvironment) {
-      for (const variable of upstreamPathVariables)
-        source = source.replaceAll(
-          `process.env.${variable}`,
-          JSON.stringify(scopedEnvironment[variable]),
-        );
-    }
-    source = source.replace(
-      ending,
-      "export { agents, detectInstalledAgents, parseSource };",
+  const names = await environmentNames(upstream, home);
+  return inspect(upstream, home, pick(environment, names), fresh ? asked : 0);
+}
+
+function environmentNames(upstream: Upstream, home: string) {
+  const key = `${upstream.packagePath}\0${upstream.version}`;
+  let probe = probes.get(key);
+  if (!probe) {
+    probe = inspect(upstream, home, {}, 0).then((binding) => {
+      // Without overrides, every global folder comes from the runtime itself.
+      if (binding.agents.some((agent) => agent.globalPath && !isAbsolute(agent.globalPath)))
+        throw signatureChanged(upstream.version, "agent definitions");
+      // A runtime that settles these before it is asked would ignore each profile's own folder.
+      if (!profileVariables.every((name) => binding.environmentNames.includes(name)))
+        throw signatureChanged(upstream.version, "profile folders");
+      return binding.environmentNames;
+    });
+    probes.set(key, probe);
+    probe.catch(() => probes.delete(key));
+  }
+  return probe;
+}
+
+/** Reuses an inspection that is still running or began after `since`. */
+function inspect(
+  upstream: Upstream,
+  home: string,
+  overrides: UpstreamEnvironmentOverrides,
+  since: number,
+) {
+  const selected = resolve(home);
+  const env = {
+    ...pick(process.env, ["PATH", "SystemRoot", "SystemDrive", "TEMP", "TMP", "TMPDIR"]),
+    ...overrides,
+    HOME: selected,
+    USERPROFILE: selected,
+  };
+  const key = createHash("sha256")
+    .update(JSON.stringify([upstream.packagePath, upstream.version, Object.entries(env).sort()]))
+    .digest("hex");
+  const existing = inspections.get(key);
+  if (existing && (existing.running || existing.started > since)) return existing.binding;
+  const binding = (async () => {
+    const library = join(upstream.pkgRoot, "dist/index.mjs");
+    if (!(await stat(library).catch(() => null)))
+      throw signatureChanged(upstream.version, "library entry point");
+    const { stdout } = await exec(
+      process.execPath,
+      ["--input-type=module", "-e", inspection, pathToFileURL(library).href],
+      { env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
     );
-    const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-    return { version: upstream.version, ...(await import(moduleUrl)) };
+    const parsed = parseBinding(stdout, upstream.version);
+    if (!parsed) throw signatureChanged(upstream.version, "agent definitions");
+    return parsed;
   })();
-  bindingPromises.set(key, bindingPromise);
-  return bindingPromise;
+  const record: Inspection = { binding, started: ++clock, running: true };
+  inspections.set(key, record);
+  binding.then(
+    () => { record.running = false; },
+    // Retry on the next call; a failed inspection may be temporary.
+    () => { inspections.delete(key); },
+  );
+  return binding;
+}
+
+/** The selected runtime's version, readable even when Equip cannot bind that runtime. */
+export async function getSkillsVersion() {
+  return (await selectedPackage()).version;
 }
 
 export async function getCompatibility(
   home?: string,
   environment?: UpstreamEnvironmentOverrides,
 ) {
-  const binding = await upstreamBinding(home, environment);
-  const agents = binding.agents as Record<string, UpstreamAgent>;
-  return {
-    version: binding.version,
-    agents: Object.entries(agents).map(([id, agent]) => ({
-      id,
-      name: agent.displayName,
-      globalPath: agent.globalSkillsDir ?? "",
-      projectPath: agent.skillsDir,
-    })),
-    checkedAt: new Date().toISOString(),
-  };
+  const { version, agents } = await upstreamBinding(home, environment);
+  return { version, agents, checkedAt: new Date().toISOString() };
 }
 
 export async function getDetectedAgents(
   home?: string,
   environment?: UpstreamEnvironmentOverrides,
 ) {
-  const binding = await upstreamBinding(home, environment);
-  const ids = await binding.detectInstalledAgents();
-  const compatibility = await getCompatibility(home, environment);
-  return compatibility.agents.filter((agent) => ids.includes(agent.id));
+  const { agents, detected } = await upstreamBinding(home, environment, { fresh: true });
+  return agents.filter((agent) => detected.includes(agent.id));
 }
 
-export async function parseUpstreamSource(source: string) {
-  return (await upstreamBinding()).parseSource(source);
+/** Variables a background service must keep so it finds the same agent folders as this session. */
+export async function getAgentPathEnvironmentNames(skillsRoot: string, home: string = homedir()) {
+  return environmentNames(await selectedPackage(skillsRoot), home);
+}
+
+/** A repository or website address, as opposed to anything git could read from this computer. */
+export const isNetworkSource = (parsed?: { type?: string; url?: string }) =>
+  parsed?.type !== "local" && /^(?:(?:https?|ssh|git):\/\/|[^\s/:@]+@[^\s/:]+:)/i.test(parsed?.url ?? "");
+
+/**
+ * Classifies a source the way the skills executable will. The library does not export
+ * its parser, and the server relies on it to refuse local paths, so a release where it
+ * is missing or no longer tells a local path from a repository is refused.
+ */
+export async function parseUpstreamSource(source: string): Promise<{ type?: string; url?: string }> {
+  const upstream = await selectedPackage();
+  const { parseSource } = await import(
+    pathToFileURL(join(upstream.pkgRoot, "dist/_chunks/parser.mjs")).href
+  ).catch(() => ({}) as { parseSource?: unknown });
+  if (typeof parseSource !== "function" ||
+      [".", "./skill", "../skill", resolve("skill")].some((path) => parseSource(path)?.type !== "local") ||
+      !isNetworkSource(parseSource("owner/repository")))
+    throw signatureChanged(upstream.version, "source parser");
+  return parseSource(source);
 }
 
 export const compatibility = getCompatibility;

@@ -7,7 +7,7 @@
     "test": "tests"
   },
   "scripts": {
-    "dev": "concurrently --kill-others \"tsx watch --exclude '**/equip-skills-binding-*.mjs' --exclude '.equip-data/**' server/index.ts\" \"vite\"",
+    "dev": "concurrently --kill-others \"tsx watch --exclude '.equip-data/**' server/index.ts\" \"vite\"",
     "build": "vite build && npm run build:cli",
     "build:vercel": "tsx scripts/build-vercel.ts",
     "build:cli": "esbuild cli/index.ts --bundle --platform=node --format=cjs --target=node22.20 --external:skills --outfile=dist/equip.cjs",
@@ -45,7 +45,7 @@
     "react-dom": "^19.3.0",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
-    "skills": "^1.7.0",
+    "skills": "^1.13.1",
     "tsx": "^4.23.15",
     "yaml": "^2.9.1"
   },

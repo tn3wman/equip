@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { DesiredState, InstructionFilename, InstructionLocation, Instructions, Receipt, SkillFile } from '../shared/types.ts';
 import { skillRevision } from '../shared/library.ts';
 import { instructionEnabled, instructionKey } from '../shared/instructions.ts';
 import { portableFilesRevision } from './file-state.ts';
-import { discoverConfigurationRoots, type ProfileDiscoveryOptions } from './profiles.ts';
+import { discoverConfigurationRoots, homePath, type ProfileDiscoveryOptions } from './profiles.ts';
 import type { RecoveryArchive } from './recovery.ts';
 import type { AgentTarget } from './sync.ts';
 import { acquireLock, renameReplacing } from './atomic.ts';
@@ -146,11 +147,21 @@ export async function discoverInstructionLocations(targets: AgentTarget[], optio
       filename:root.id === 'claude-code' ? 'CLAUDE.md' : 'AGENTS.md',
       path:join(root.root, root.id === 'claude-code' ? 'CLAUDE.md' : 'AGENTS.md')});
   }
-  // Upstream defines detected agent roots. These adapters describe native global
-  // instruction loaders, not another copy of the upstream agent compatibility list.
-  const nativeFiles: Record<string,string> = {
-    'gemini-cli':'GEMINI.md', 'antigravity':'GEMINI.md', 'github-copilot':'copilot-instructions.md',
-    'opencode':'AGENTS.md', 'qwen-code':'QWEN.md', 'mistral-vibe':'AGENTS.md', 'windsurf':'global_rules.md',
+  const home = resolve(options.home ?? homedir());
+  const environment = options.environment ?? (options.home ? {} : process.env);
+  const configured = (variable: string, fallback: string) => homePath(home,environment[variable]?.trim() || fallback);
+  // Upstream defines detected agents and their skill folders. These adapters describe
+  // native global instruction loaders: the file, and the agent's own configuration
+  // folder for agents that read skills from the shared ~/.agents/skills.
+  const sharedSkills = join(home,'.agents','skills');
+  const nativeFiles: Record<string,{filename:string;root:string}> = {
+    'gemini-cli':{filename:'GEMINI.md',root:join(home,'.gemini')},
+    'antigravity':{filename:'GEMINI.md',root:join(home,'.gemini')},
+    'github-copilot':{filename:'copilot-instructions.md',root:join(home,'.copilot')},
+    'opencode':{filename:'AGENTS.md',root:join(configured('XDG_CONFIG_HOME','.config'),'opencode')},
+    'qwen-code':{filename:'QWEN.md',root:configured('QWEN_HOME','.qwen')},
+    'mistral-vibe':{filename:'AGENTS.md',root:configured('VIBE_HOME','.vibe')},
+    'windsurf':{filename:'global_rules.md',root:join(home,'.codeium/windsurf')},
   };
   for (const target of targets) {
     if (target.project) continue; // Project instructions are local, additive repository files.
@@ -158,15 +169,18 @@ export async function discoverInstructionLocations(targets: AgentTarget[], optio
       if (options.autoDetect === false) {
         const filename = target.id === 'claude-code' ? 'CLAUDE.md' : 'AGENTS.md';
         const candidates = roots.filter(r => r.id === target.id && r.profile === target.profile);
-        for (const root of candidates.length ? candidates : [{root:dirname(target.path),profile:target.profile}])
+        const fallback = target.id === 'codex' && resolve(target.path) === sharedSkills
+          ? configured('CODEX_HOME','.codex') : dirname(target.path);
+        for (const root of candidates.length ? candidates : [{root:fallback,profile:target.profile}])
           locations.push({agent:target.id, profile:root.profile, filename, path:join(root.root,filename)});
       }
       continue;
     }
-    let filename = nativeFiles[target.id];
-    if (!filename) continue;
-    let root = dirname(target.path);
-    if (target.id === 'antigravity') root = dirname(root);
+    const native = nativeFiles[target.id];
+    if (!native) continue;
+    let filename = native.filename;
+    let root = resolve(target.path) === sharedSkills ? native.root : dirname(target.path);
+    if (target.id === 'antigravity' && root !== native.root) root = dirname(root);
     if (target.id === 'windsurf') root = join(root,'memories');
     let warning: string|undefined;
     if (target.id === 'gemini-cli' || target.id === 'qwen-code') {

@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  includedTargets,
+  locationsForTargets,
   retainedConfiguredTargets,
   selectAgentTargets,
+  withMergedExclusions,
 } from "../cli/targets.ts";
 
 const agents = [
@@ -61,4 +64,18 @@ test("auto detection drops cached globals but retains explicit profiles and proj
   ];
   assert.deepEqual(retainedConfiguredTargets(true, targets), targets.slice(1));
   assert.deepEqual(retainedConfiguredTargets(false, targets), targets);
+});
+
+test("exclusions cover the instructions of profiles merged into one skill folder", () => {
+  const targets = [{ id: "codex", path: "/agents", aliases: [{ profile: "default", path: "/agents" }, { profile: "work", path: "/agents" }] }];
+  const locations = [undefined, "work"].map(profile => ({ agent: "codex", profile, filename: "AGENTS.md" as const, path: `/${profile}/AGENTS.md` }));
+  const profiles = (excludedAgents: Array<{ agent: string; profile?: string }>) => {
+    const desired = withMergedExclusions({ generation: 1, skills: [], resolutions: {}, excludedAgents }, targets);
+    return { active: locationsForTargets(locations, includedTargets(targets, desired), desired).map(location => location.profile), excluded: desired.excludedAgents };
+  };
+  assert.deepEqual(profiles([]).active, [undefined, "work"]);
+  assert.deepEqual(profiles([{ agent: "codex", profile: "work" }]).active, [undefined]);
+  const folder = profiles([{ agent: "codex" }]);
+  assert.deepEqual(folder.active, []);
+  assert.ok(folder.excluded?.some(item => item.profile === "work"), "the merged profile's file is retained, not removed");
 });

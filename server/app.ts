@@ -401,8 +401,8 @@ function validateAgents(agents: unknown): asserts agents is Device["agents"] {
     if (agent.detection !== undefined && !["installation", "configuration"].includes(agent.detection)) throw httpError(400, "Invalid agent detection evidence.");
     if (agent.detectionPath !== undefined && !valid(agent.detectionPath, 2048)) throw httpError(400, "Invalid agent detection path.");
     if (agent.aliases !== undefined) {
-      if (!Array.isArray(agent.aliases) || agent.aliases.length > 50)
-        throw httpError(400, "Agent aliases must be an array of at most 50 aliases.");
+      if (!Array.isArray(agent.aliases) || agent.aliases.length > 100)
+        throw httpError(400, "Agent aliases must be an array of at most 100 aliases.");
       for (const alias of agent.aliases)
         if (!alias || !valid(alias.profile, 200) || !valid(alias.path, 2048))
           throw httpError(400, "An agent alias has invalid fields.");
@@ -1221,8 +1221,10 @@ export async function createApp(
     } catch (error) { next(error); }
   });
   const resolveSource = async (source: string, name?: string) => {
-    const parsed = await (await upstream()).parseUpstreamSource(source);
-    if (parsed?.type === "local" || /^file:/i.test(source))
+    const { parseUpstreamSource, isNetworkSource } = await upstream();
+    // Only a network address may reach git: prefixes such as github: can wrap a file URL,
+    // and git reads a bare name as a folder on this server.
+    if (!isNetworkSource(await parseUpstreamSource(source)))
       throw httpError(
         400,
         "Server-local sources are not allowed. Connect a device that can access this source and install or import it there.",
@@ -1807,7 +1809,9 @@ export async function createApp(
     const device = req.workspace!.devices.find(item => item.id === req.params.id && !item.disconnectedAt);
     if (!device) throw httpError(404, "Computer not found.");
     const targets = validateInstructionTargets((req.body?.excludedAgents ?? []).map((item: any) => ({...item, deviceId:device.id, enabled:false})));
-    if (targets.some(target => !device.agents.some(agent => agent.id === target.agent && agent.profile === target.profile && agent.project === target.project))) throw httpError(400, "The excluded configuration was not detected on this computer.");
+    // An agent excluded earlier may no longer be reported: its folder can become shared, or its support end.
+    const known = [...device.agents.map(({id,profile,project}) => ({agent:id,profile,project})), ...(device.excludedAgents ?? [])];
+    if (targets.some(target => !known.some(item => item.agent === target.agent && item.profile === target.profile && item.project === target.project))) throw httpError(400, "The excluded configuration was not detected on this computer.");
     device.excludedAgents = targets.map(({agent,profile,project}) => ({agent,profile,project}));
     bump(req.workspace!);
     return device;

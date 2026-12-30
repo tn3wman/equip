@@ -8,23 +8,78 @@ import { promisify } from "node:util";
 import {
   getCompatibility,
   getDetectedAgents,
-  getAgentPathEnvironmentNames,
   parseUpstreamSource,
   resolveSkill,
   sourceProcessEnvironment,
 } from "../shared/upstream.ts";
 
-test("agent path environment names come from the installed upstream definitions", async () => {
-  const names = await getAgentPathEnvironmentNames();
-  for (const name of [
-    "XDG_CONFIG_HOME",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "VIBE_HOME",
-    "HERMES_HOME",
-  ])
-    assert.ok(names.includes(name), `missing ${name}`);
-  assert.equal(new Set(names).size, names.length);
+test("agent folders follow the requested environment, not this process", async () => {
+  const home = await mkdtemp(join(tmpdir(), "equip-environment-test-"));
+  const vibe = join(home, "custom-vibe");
+  const claude = join(home, "custom-claude");
+  await mkdir(vibe);
+  const environment = { VIBE_HOME: vibe, CLAUDE_CONFIG_DIR: claude,
+    HERMES_HOME: "/data/$GITHUB_TOKEN", GITHUB_TOKEN: "test-only" };
+  const scoped = await getCompatibility(home, environment);
+  assert.equal(scoped.agents.find((agent) => agent.id === "claude-code")?.globalPath, join(claude, "skills"));
+  // Hermes expands variables in its setting; the credential never reaches the library.
+  assert.ok(!JSON.stringify(scoped).includes("test-only"));
+  assert.ok((await getDetectedAgents(home, environment)).some((agent) => agent.id === "mistral-vibe"));
+  assert.ok(!(await getDetectedAgents(home, {})).some((agent) => agent.id === "mistral-vibe"));
+  // Detection must notice an agent installed after the first look.
+  await mkdir(join(home, ".vibe"));
+  assert.ok((await getDetectedAgents(home, {})).some((agent) => agent.id === "mistral-vibe"));
+});
+
+test("a runtime that cannot be bound completely is refused", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "equip-refused-runtime-"));
+  const previous = process.env.EQUIP_SKILLS_ROOT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.EQUIP_SKILLS_ROOT;
+    else process.env.EQUIP_SKILLS_ROOT = previous;
+  });
+  const agent = (id: string, extra = {}) =>
+    ({ id, name: id, projectSkillsDir: ".agents/skills", globalSkillsDir: join(root, id), universal: true, ...extra });
+  const complete = [agent("claude-code"), agent("codex")];
+  const use = async (name: string, agents: unknown[] | undefined, options: { version?: string; detected?: string[]; parser?: string; reads?: string } = {}) => {
+    const directory = join(root, name);
+    await mkdir(join(directory, "dist/_chunks"), { recursive: true });
+    await writeFile(join(directory, "package.json"), JSON.stringify({ type: "module", version: "99.0.0" }));
+    if (agents) await writeFile(join(directory, "dist/index.mjs"),
+      `export const version=${JSON.stringify(options.version ?? "99.0.0")};${options.reads ?? "const reads=()=>[process.env.CLAUDE_CONFIG_DIR,process.env.CODEX_HOME]"};export const getSupportedAgents=()=>(reads(),${JSON.stringify(agents)});export const detectAgents=async()=>({agents:${JSON.stringify((options.detected ?? []).map((id) => ({ id })))}});`);
+    if (options.parser) await writeFile(join(directory, "dist/_chunks/parser.mjs"), options.parser);
+    process.env.EQUIP_SKILLS_ROOT = directory;
+  };
+  await use("complete", complete, { detected: ["codex"] });
+  assert.deepEqual((await getDetectedAgents()).map((item) => item.id), ["codex"]);
+
+  const refused: Array<[string, unknown[] | undefined, object?]> = [
+    ["no-library", undefined],
+    ["no-agents", []],
+    ["no-claude", [agent("codex")]],
+    ["codex-without-folder", [agent("claude-code"), agent("codex", { globalSkillsDir: null })]],
+    ["renamed-field", [...complete, { id: "other", name: "Other", skillsDir: ".agents/skills", globalSkillsDir: null }]],
+    ["relative-folder", [...complete, agent("other", { globalSkillsDir: ".other/skills" })]],
+    ["parent-project-folder", [...complete, agent("other", { projectSkillsDir: "../skills" })]],
+    ["windows-project-folder", [...complete, agent("other", { projectSkillsDir: "C:\\skills" })]],
+    ["other-version", complete, { version: "98.0.0" }],
+    ["unknown-detection", complete, { detected: ["unknown"] }],
+    ["profile-folders-read-too-early", complete, { reads: "const early=[process.env.CLAUDE_CONFIG_DIR,process.env.CODEX_HOME],reads=()=>early" }],
+  ];
+  for (const [name, agents, options] of refused) {
+    await use(name, agents, options);
+    await assert.rejects(getCompatibility(), /bundle signature changed/, name);
+  }
+
+  // The server refuses its own local paths by this answer, so a parser that is
+  // missing or stops recognizing them must not pass as "not local".
+  await use("no-parser", complete);
+  await assert.rejects(parseUpstreamSource("owner/repo"), /bundle signature changed/);
+  await use("permissive-parser", complete, { parser: 'export const parseSource=()=>({type:"github"});' });
+  await assert.rejects(parseUpstreamSource("owner/repo"), /bundle signature changed/);
+  await use("renamed-parser-field", complete, { parser:
+    'export const parseSource=(source)=>/^(\\.|\\/|[A-Z]:)/i.test(source)?{type:"local",url:source}:{type:"github",repoUrl:"https://github.com/"+source};' });
+  await assert.rejects(parseUpstreamSource("owner/repo"), /bundle signature changed/);
 });
 
 test("server source subprocess cannot inherit application credentials or Node hooks", async () => {
@@ -107,7 +162,7 @@ test("agent detection uses upstream global definitions and installation markers"
     const compatibility = await getCompatibility(home);
     assert.equal(
       compatibility.agents.find((agent) => agent.id === "codex")?.globalPath,
-      join(home, ".codex/skills"),
+      join(home, ".agents/skills"),
     );
     assert.equal(
       compatibility.agents.find((agent) => agent.id === "claude-code")
@@ -148,6 +203,8 @@ test("upstream parser accepts SSH source syntax", async () => {
   )) as { type?: string; url?: string };
   assert.equal(parsed.type, "git");
   assert.match(parsed.url ?? "", /vercel-labs\/agent-skills/);
+  for (const local of ["/etc", "./skill", "../skill", ".", "github:/etc", "github:./skill", "C:\\skill"])
+    assert.equal((await parseUpstreamSource(local)).type, "local", local);
 });
 
 test(
@@ -172,20 +229,18 @@ test("compatibility hot-loads an atomically promoted managed package path", asyn
   await cp(resolve("node_modules/skills"), join(modules, "skills"), {
     recursive: true,
   });
-  await cp(resolve("node_modules/yaml"), join(modules, "yaml"), {
-    recursive: true,
-  });
-  await cp(resolve("node_modules/tar"), join(modules, "tar"), {
-    recursive: true,
-  });
+  for (const dependency of Object.keys(JSON.parse(await readFile(resolve("node_modules/skills/package.json"), "utf8")).dependencies))
+    await cp(resolve("node_modules", dependency), join(modules, dependency), { recursive: true });
   const packageFile = join(modules, "skills/package.json");
   const original = JSON.parse(await readFile(packageFile, "utf8"));
   process.env.EQUIP_SKILLS_ROOT = join(modules, "skills");
   const before = await getCompatibility(join(sandbox, "home-a"));
-  original.version = "1.7.0-promoted";
-  await writeFile(packageFile, JSON.stringify(original));
+  const promoted = `${original.version}-promoted`;
+  const library = join(modules, "skills/dist/_chunks/pipeline.mjs");
+  await writeFile(library, (await readFile(library, "utf8")).replace(`version = "${original.version}"`, `version = "${promoted}"`));
+  await writeFile(packageFile, JSON.stringify({ ...original, version: promoted }));
   const after = await getCompatibility(join(sandbox, "home-a"));
-  assert.equal(before.version, "1.7.0");
-  assert.equal(after.version, "1.7.0-promoted");
+  assert.equal(before.version, original.version);
+  assert.equal(after.version, promoted);
   delete process.env.EQUIP_SKILLS_ROOT;
 });

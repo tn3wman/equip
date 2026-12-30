@@ -4,8 +4,6 @@ import { basename, join, resolve } from "node:path";
 import {
   getCompatibility,
   getDetectedAgents,
-  getAgentPathEnvironmentNames,
-  type UpstreamEnvironmentOverrides,
 } from "../shared/upstream.ts";
 import type { CompatibleAgent } from "./targets.ts";
 
@@ -61,10 +59,10 @@ interface T3Profile {
   profile: string;
 }
 
-function homePath(home: string, value: string) {
+export function homePath(home: string, value: string) {
   const configured = value.trim();
-  return configured === "~" ? home : configured.startsWith("~/")
-    ? resolve(home, configured.slice(2)) : resolve(home, configured);
+  return configured === "~" ? home : /^~[/\\]/.test(configured)
+    ? join(home, ...configured.slice(2).split(/[/\\]+/)) : resolve(home, configured);
 }
 
 function t3Settings(home: string, environment: NodeJS.ProcessEnv, explicit?: string) {
@@ -159,16 +157,8 @@ export async function discoverAgentProfiles(
 ): Promise<DetectedAgentProfile[]> {
   const home = resolve(options.home ?? homedir());
   const environment = options.environment ?? (options.home ? {} : process.env);
-  const pathEnvironmentNames = await getAgentPathEnvironmentNames();
-  const baselineOverrides: UpstreamEnvironmentOverrides = Object.fromEntries(
-    pathEnvironmentNames.map((variable) => [
-      variable,
-      environment[variable]?.trim() || undefined,
-    ]),
-  );
-  const [compatible, detected, entries, configuredProfiles] = await Promise.all([
-    getCompatibility(home, baselineOverrides),
-    getDetectedAgents(home, baselineOverrides),
+  const [detected, entries, configuredProfiles] = await Promise.all([
+    getDetectedAgents(home, environment),
     readdir(home, { withFileTypes: true }).catch(() => []),
     t3Profiles(
       home,
@@ -182,11 +172,10 @@ export async function discoverAgentProfiles(
   ).map(agent => ({
     ...agent,
     detection: "configuration" as const,
-    detectionPath: agent.globalPath,
   }));
 
   for (const specification of profileAgents) {
-    const inherited = baselineOverrides[specification.variable];
+    const inherited = environment[specification.variable]?.trim();
     const defaultRoot = resolve(inherited || join(home, specification.prefix));
     const roots = [
       { root: defaultRoot, profile: profileName(specification.prefix, defaultRoot) },
@@ -205,15 +194,19 @@ export async function discoverAgentProfiles(
     const seen = new Map<string, DetectedAgentProfile>();
     const seenRoots = new Set<string>();
     const canonicalDefault = await physical(defaultRoot);
+    const candidates: Array<{ root: string; profile: string; canonical: string }> = [];
     for (const candidate of roots) {
-      const { root } = candidate;
-      if (!(await directory(root))) continue;
-      const canonical = await physical(root);
+      if (!(await directory(candidate.root))) continue;
+      const canonical = await physical(candidate.root);
       if (seenRoots.has(canonical)) continue;
       seenRoots.add(canonical);
-      const overrides = { ...baselineOverrides, [specification.variable]: root };
-      const scoped = await getCompatibility(home, overrides);
-      const agent = scoped.agents.find((item) => item.id === specification.id);
+      candidates.push({ ...candidate, canonical });
+    }
+    const compatibilities = await Promise.all(candidates.map(({ root }) =>
+      getCompatibility(home, { ...environment, [specification.variable]: root })));
+    for (const [index, candidate] of candidates.entries()) {
+      const { root, canonical } = candidate;
+      const agent = compatibilities[index].agents.find((item) => item.id === specification.id);
       if (!agent?.globalPath) continue;
       const destination = await physical(agent.globalPath);
       const alias = {

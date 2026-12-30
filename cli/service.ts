@@ -3,6 +3,7 @@ import { homedir, platform as hostPlatform } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { getAgentPathEnvironmentNames } from "../shared/upstream.ts";
 import { tryLock } from "./atomic.ts";
 
 const xml = (value: string) =>
@@ -12,13 +13,18 @@ const xml = (value: string) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
-const systemd = (value: string) => `"${value.replace(/([\\"])/g, "\\$1")}"`;
+// systemd and batch files read a single % as the start of a substitution.
+const literalPercent = (value: string) => value.replace(/%/g, "%%");
+const systemd = (value: string) => `"${literalPercent(value).replace(/([\\"])/g, "\\$1")}"`;
 const windows = (value: string) => `"${value.replace(/"/g, '""')}"`;
 // PowerShell also treats typographic single quotes as quote characters.
 const powershell = (value: string) => `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 // Older Windows installs registered this script. Remove once no recorded
 // service path ends with it (every such install has upgraded or reconnected).
 const legacyWindowsScript = "equip-worker.cmd";
+/** Whether a service file, from this release or an earlier one, runs this Equip home. */
+export const belongsTo = (content: string, equipHome: string) =>
+  content.includes(equipHome) || content.includes(literalPercent(equipHome));
 /** Whether the worker starts at boot without a login, or only at logon. */
 export type ServiceMode = "startup" | "logon";
 export interface ServiceRecord {
@@ -47,22 +53,6 @@ export interface ServiceOptions {
   pathEnvironmentNames?: string[];
 }
 
-async function upstreamPathEnvironmentNames(skillsRoot: string) {
-  const source = await readFile(join(skillsRoot, "dist/cli.mjs"), "utf8");
-  const start = source.indexOf("const home = homedir();");
-  const end = source.indexOf("const agents = {", start);
-  if (start < 0 || end < 0)
-    throw new Error(
-      "Installed skills runtime changed its agent path definitions; refusing to create an incomplete background service",
-    );
-  const names = new Set(["XDG_CONFIG_HOME"]);
-  for (const match of source
-    .slice(start, end)
-    .matchAll(/process\.env\.([A-Z][A-Z0-9_]*)/g))
-    names.add(match[1]);
-  return [...names];
-}
-
 export async function serviceDefinition(
   command: string,
   equipHome: string,
@@ -85,7 +75,7 @@ export async function serviceDefinition(
       : join(equipHome, "runtime/node_modules/skills"));
   const pathEnvironmentNames =
     options.pathEnvironmentNames ??
-    (await upstreamPathEnvironmentNames(skillsRoot));
+    (await getAgentPathEnvironmentNames(skillsRoot, home));
   const optionalEnvironment = [
     ["EQUIP_AGENT_HOME", environment.EQUIP_AGENT_HOME],
     ["EQUIP_TARGET", environment.EQUIP_TARGET],
@@ -117,14 +107,12 @@ export async function serviceDefinition(
   if (os === "linux") {
     const unit = `${label}.service`;
     const path = join(home, `.config/systemd/user/${unit}`);
+    const setting = (key: string, value: string) =>
+      `Environment="${key}=${literalPercent(value).replace(/"/g, '\\"')}"`;
     const optional = optionalEnvironment
-      .filter((entry) => entry[1])
-      .map(
-        ([key, value]) =>
-          `Environment="${key}=${String(value).replace(/"/g, '\\"')}"`,
-      )
+      .flatMap(([key, value]) => (key && value ? [setting(key, value)] : []))
       .join("\n");
-    const content = `[Unit]\nDescription=Equip skill synchronization\nAfter=network-online.target\n[Service]\nExecStart=${systemd(node)} ${systemd(command)} worker\nEnvironment="EQUIP_HOME=${equipHome.replace(/"/g, '\\"')}"\nEnvironment="EQUIP_SERVER=${server.replace(/"/g, '\\"')}"\nEnvironment="EQUIP_SKILLS_ROOT=${skillsRoot.replace(/"/g, '\\"')}"\n${optional}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=default.target\n`;
+    const content = `[Unit]\nDescription=Equip skill synchronization\nAfter=network-online.target\n[Service]\nExecStart=${systemd(node)} ${systemd(command)} worker\n${setting("EQUIP_HOME", equipHome)}\n${setting("EQUIP_SERVER", server)}\n${setting("EQUIP_SKILLS_ROOT", skillsRoot)}\n${optional}\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=default.target\n`;
     return {
       os,
       label,
@@ -143,12 +131,13 @@ export async function serviceDefinition(
     // New name: upgrades must never rewrite the legacy script, because a
     // running cmd.exe rereads its batch file by byte offset.
     const path = join(equipHome, "equip-service.cmd");
+    const setting = (key: string, value: string) =>
+      `set "${key}=${literalPercent(value)}"\r\n`;
     const optional = optionalEnvironment
-      .filter((entry) => entry[1])
-      .map(([key, value]) => `set "${key}=${value}"\r\n`)
+      .flatMap(([key, value]) => (key && value ? [setting(key, value)] : []))
       .join("");
     // Git credential helpers must fail fast when the worker has no interactive session.
-    const content = `@echo off\r\nset "EQUIP_HOME=${equipHome}"\r\nset "EQUIP_SERVER=${server}"\r\nset "EQUIP_SKILLS_ROOT=${skillsRoot}"\r\nset "GCM_INTERACTIVE=never"\r\nset "GIT_TERMINAL_PROMPT=0"\r\n${optional}${windows(node)} ${windows(command)} worker\r\n`;
+    const content = `@echo off\r\n${setting("EQUIP_HOME", equipHome)}${setting("EQUIP_SERVER", server)}${setting("EQUIP_SKILLS_ROOT", skillsRoot)}set "GCM_INTERACTIVE=never"\r\nset "GIT_TERMINAL_PROMPT=0"\r\n${optional}${literalPercent(`${windows(node)} ${windows(command)}`)} worker\r\n`;
     // S4U with an AtStartup trigger runs the worker after a reboot with nobody logged on.
     const script = [
       "$ErrorActionPreference='Stop'",
@@ -291,7 +280,7 @@ async function publishService(definition: ServiceDefinition, equipHome: string) 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = await readFile(definition.path, "utf8");
-    if (!existing.includes(equipHome) || !existing.trimEnd().endsWith(" worker"))
+    if (!belongsTo(existing, equipHome) || !existing.trimEnd().endsWith(" worker"))
       throw new Error(`Refusing to use incomplete or unowned service ${definition.path}`);
   } finally {
     await rm(temporary, { force: true });
@@ -303,7 +292,7 @@ export async function writeService(
   equipHome: string,
 ) {
   const existing = await readFile(definition.path, "utf8").catch(() => "");
-  if (existing && !existing.includes(equipHome))
+  if (existing && !belongsTo(existing, equipHome))
     throw new Error(`Refusing to overwrite unowned service ${definition.path}`);
   await mkdir(dirname(definition.path), { recursive: true });
   await writeFile(definition.path, definition.content, { mode: 0o700 });
@@ -314,7 +303,8 @@ export async function serviceRemoval(
   server: string,
   options: ServiceOptions = {},
 ) {
-  const definition = await serviceDefinition(command, equipHome, server, options);
+  // Removal needs only the label and path, so it works whatever state the runtime is in.
+  const definition = await serviceDefinition(command, equipHome, server, { ...options, pathEnvironmentNames: [] });
   if (definition.os === "darwin")
     return {
       paths: [definition.path],

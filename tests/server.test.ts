@@ -232,13 +232,13 @@ test("skill inspection requires a real account and rejects server-local sources 
   assert.equal(demoInspect.response.status, 403);
   const cookie = await register("inspector@example.com");
   const callsBeforeLocal = resolverCalls;
-  const local = await post(
-    "/api/skills/inspect",
-    { source: "/tmp/server-secret-skill" },
-    cookie,
-  );
-  assert.equal(local.response.status, 400);
-  assert.match(local.body.error, /Server-local sources are not allowed/);
+  // github: can wrap a file URL, and git reads a bare name as a folder beside the server.
+  for (const source of ["/tmp/server-secret-skill", "file:///tmp/skill", "github:file:///tmp/skill",
+    "github:github:FILE://localhost/tmp/skill", "server-folder"]) {
+    const local = await post("/api/skills/inspect", { source }, cookie);
+    assert.equal(local.response.status, 400, source);
+    assert.match(local.body.error, /Server-local sources are not allowed/, source);
+  }
   assert.equal(resolverCalls, callsBeforeLocal);
   const remote = await post(
     "/api/skills/inspect",
@@ -1123,6 +1123,22 @@ test("private sources resolve once on a connected device without exposing creden
       .revision,
     "private-r1",
   );
+});
+
+test("an excluded profile stays valid after its folder becomes shared with another profile", async () => {
+  const cookie = await register("shared-profile-exclusion@example.com");
+  const device = await connectDevice(cookie, "Shared profile computer");
+  const report = (agent: object) => call("/api/device/heartbeat",{method:"POST",headers:device.headers,body:JSON.stringify({agents:[{id:"codex",name:"Codex",...agent}]})});
+  const exclude = async (...profiles:string[]) => (await call(`/api/devices/${device.deviceId}/agents`,{method:"PATCH",
+    body:JSON.stringify({excludedAgents:profiles.map(profile => ({agent:"codex",profile}))})},cookie)).response.status;
+  await report({path:"/tmp/work",profile:"work"});
+  assert.equal(await exclude("work"),200);
+  await report({path:"/tmp/agents",aliases:[{profile:"default",path:"/tmp/agents"},{profile:"work",path:"/tmp/agents"}]});
+  assert.equal(await exclude("work"),200);
+  assert.equal(await exclude("work","unknown"),400);
+  assert.equal(await exclude(),200);
+  const many = await report({path:"/tmp/agents",aliases:Array.from({length:100},(_,index) => ({profile:`p${index}`,path:"/tmp/agents"}))});
+  assert.equal(many.response.status,200,"every profile that was once its own agent fits as an alias");
 });
 
 test("receipts require every enabled agent and native limits do not remove desired instructions", async () => {

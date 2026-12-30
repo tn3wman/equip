@@ -10,6 +10,7 @@ import {
   serviceRemoval,
   upgradeRecordedService,
   withServiceLock,
+  writeService,
 } from "../cli/service.ts";
 
 test("service definitions use absolute Node and CLI paths on every platform", async () => {
@@ -336,6 +337,8 @@ test("service definitions preserve upstream agent path configuration without cre
     CODEX_HOME: "/Users/test/.codex-work",
     CLAUDE_CONFIG_DIR: "/Users/test/.claude-work",
     XDG_CONFIG_HOME: "/Users/test/.config-work",
+    QWEN_HOME: "/Users/test/.qwen-work",
+    HERMES_HOME: "/Users/test/$GITHUB_TOKEN/%GITHUB_TOKEN%",
     GITHUB_TOKEN: "secret-not-for-service",
   };
   const options = {
@@ -354,9 +357,34 @@ test("service definitions preserve upstream agent path configuration without cre
     assert.match(definition.content, /CODEX_HOME/);
     assert.match(definition.content, /CLAUDE_CONFIG_DIR/);
     assert.match(definition.content, /XDG_CONFIG_HOME/);
+    assert.match(definition.content, /QWEN_HOME/);
     assert.doesNotMatch(
       definition.content,
-      /GITHUB_TOKEN|secret-not-for-service/,
+      /GITHUB_TOKEN=|<key>GITHUB_TOKEN|secret-not-for-service/,
     );
+    // cmd.exe and systemd would otherwise substitute their own value.
+    if (platform !== "darwin") assert.match(definition.content, /\/%%GITHUB_TOKEN%%"/);
   }
+});
+
+test("a service for a home with a percent sign is recognized as Equip's own", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "equip-percent-%h-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const equipHome = join(root, "state");
+  const definition = await serviceDefinition("/opt/equip/equip.cjs", equipHome, "https://equip.test",
+    { platform: "linux", home: root, nodePath: "/opt/node", environment: {}, pathEnvironmentNames: [] });
+  assert.ok(definition.content.includes(equipHome.replace("%h", "%%h")));
+  await writeService(definition, equipHome);
+  await writeService(definition, equipHome);
+  await writeFile(definition.path, definition.content.replaceAll("%%", "%"));
+  await writeService(definition, equipHome);
+});
+
+test("a service can be removed when its skills runtime cannot be inspected", async () => {
+  const removal = await serviceRemoval("/opt/equip/equip.cjs", "/tmp/equip-state", "https://equip.test", {
+    platform: "linux", home: "/tmp/home", nodePath: "/opt/node/bin/node",
+    environment: { EQUIP_SKILLS_ROOT: "/does-not-exist/skills" },
+  });
+  assert.equal(removal.paths.length, 1);
+  assert.ok(removal.commands.length);
 });

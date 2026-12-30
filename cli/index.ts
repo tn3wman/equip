@@ -14,12 +14,13 @@ import type {
 import {
   getCompatibility,
   getDetectedAgents,
+  getSkillsVersion,
   resolveSkill,
 } from "../shared/upstream.ts";
-import { enableService, serviceDefinition, serviceRemoval, upgradeRecordedService, withServiceLock, writeService, type ServiceRecord } from "./service.ts";
+import { belongsTo, enableService, serviceDefinition, serviceRemoval, upgradeRecordedService, withServiceLock, writeService, type ServiceRecord } from "./service.ts";
 import { flushReceiptOutbox, queueReceiptBatch, receiptBatchFingerprint } from "./outbox.ts";
 import { synchronize, type AgentTarget } from "./sync.ts";
-import { retainedConfiguredTargets, selectAgentTargets } from "./targets.ts";
+import { includedTargets, locationsForTargets, retainedConfiguredTargets, selectAgentTargets, withMergedExclusions, withRetainedInstructionDestinations } from "./targets.ts";
 import { discoverAgentProfiles } from "./profiles.ts";
 import { promoteDirectoryWithRollback, replaceExecutable, runNpmCommand, verifyArtifact, verifyPackageIntegrity, verifyReleaseManifest, verifyReleaseUpgrade } from "./update.ts";
 import { CLI_RELEASE_VERSION, type SignedReleaseManifest } from "../shared/release.ts";
@@ -170,10 +171,10 @@ async function postReceipts(
   await flushReceipts(s, base);
 }
 async function targetsFromFlags(): Promise<AgentTarget[]> {
-  const compatibility = await getCompatibility(agentHome);
-  const detected = agentHome
-    ? await getDetectedAgents(agentHome)
-    : await discoverAgentProfiles();
+  const [compatibility, detected] = await Promise.all([
+    getCompatibility(agentHome),
+    agentHome ? getDetectedAgents(agentHome) : discoverAgentProfiles(),
+  ]);
   const ids = (option("--agents") || agentOption())?.split(",").filter(Boolean);
   const project = option("--project");
   const profile = option("--profile");
@@ -195,29 +196,6 @@ function uniqueTargets(targets: AgentTarget[]) {
     ).values(),
   ];
 }
-function includedTargets(targets: AgentTarget[], desired: DesiredState) {
-  return targets.filter(target => !(desired.excludedAgents ?? []).some(excluded =>
-    excluded.agent === target.id && excluded.profile === target.profile &&
-    excluded.project === target.project));
-}
-function locationsForTargets(locations: Awaited<ReturnType<typeof discoverInstructionLocations>>, targets: AgentTarget[]) {
-  return locations.filter(location => targets.some(target =>
-    target.id === location.agent && target.project === location.project &&
-    (target.profile === location.profile || target.aliases?.some(alias => alias.profile === location.profile))));
-}
-function withRetainedInstructionDestinations(
-  desired: DesiredState,
-  unavailable: Array<{agent:string;profile?:string;project?:string}>,
-): DesiredState {
-  if (!unavailable.length) return desired;
-  const excludedAgents = [...(desired.excludedAgents ?? [])];
-  for (const destination of unavailable) {
-    if (!excludedAgents.some(excluded => excluded.agent === destination.agent &&
-      excluded.profile === destination.profile && excluded.project === destination.project))
-      excludedAgents.push({agent:destination.agent,profile:destination.profile,project:destination.project});
-  }
-  return {...desired,excludedAgents};
-}
 async function stopService(s: State) {
   if (!s.service) return;
   const removal = await serviceRemoval(
@@ -234,7 +212,7 @@ async function stopService(s: State) {
     return;
   const owned = (file: string) =>
     readFile(file, "utf8")
-      .then((content) => content.includes(equipHome))
+      .then((content) => belongsTo(content, equipHome))
       .catch(() => false);
   if (!(await owned(path))) return;
   for (const command of removal.commands)
@@ -295,11 +273,12 @@ async function maybeUpdate(s: State) {
   if (!response.ok)
     throw new Error(`CLI update check failed: ${response.status}`);
   const manifest = verifyReleaseManifest(await response.json(), base);
-  const compatibility = await getCompatibility(agentHome);
+  // Reads only the version, so a runtime this CLI cannot bind is still replaced.
+  const skillsVersion = await getSkillsVersion();
   const executable = resolve(process.argv[1]);
   const current = await readFile(executable);
   const artifactChanged = createHash("sha256").update(current).digest("hex") !== manifest.sha256;
-  verifyReleaseUpgrade(manifest, CLI_RELEASE_VERSION, compatibility.version, artifactChanged);
+  verifyReleaseUpgrade(manifest, CLI_RELEASE_VERSION, skillsVersion, artifactChanged);
   let changed = false;
   let nextExecutable: Buffer | undefined;
   if (artifactChanged) {
@@ -312,7 +291,7 @@ async function maybeUpdate(s: State) {
     verifyArtifact(data, manifest.sha256);
     nextExecutable = data;
   }
-  const stagedSkills = manifest.skillsVersion !== compatibility.version
+  const stagedSkills = manifest.skillsVersion !== skillsVersion
     ? await stageSkillsRuntime(manifest)
     : undefined;
   const replaceCli = async () => {
@@ -395,10 +374,11 @@ async function applyState(s: State) {
   await flushReceipts(s, base);
   // Remove state written by releases that treated a folder as a live authority.
   await rm(join(equipHome, "library-link.json"), { force: true });
-  let desiredBeforeLocal = await getDesired(equipHome, base, s.token);
+  const readDesired = async () => withMergedExclusions(await getDesired(equipHome, base, s.token!), targets);
+  let desiredBeforeLocal = await readDesired();
   let activeTargets = includedTargets(targets, desiredBeforeLocal);
   const allInstructionLocations = await discoverInstructionLocations(targets, {home:agentHome, autoDetect:s.autoDetect});
-  let detectedInstructionLocations = locationsForTargets(allInstructionLocations, activeTargets);
+  let detectedInstructionLocations = locationsForTargets(allInstructionLocations, activeTargets, desiredBeforeLocal);
   const instructionSupport = supportedInstructionLocations(
     detectedInstructionLocations,
     desiredBeforeLocal.instructions,
@@ -408,11 +388,11 @@ async function applyState(s: State) {
   const local = await syncLocalSkills(equipHome, activeTargets, desiredBeforeLocal, payload => request("/api/device/local", {
     method: "POST", body: JSON.stringify(payload),
   }, s.token, base));
-  if (local.changed) desiredBeforeLocal = await getDesired(equipHome, base, s.token);
+  if (local.changed) desiredBeforeLocal = await readDesired();
   const localInstructions = await syncLocalInstructions(equipHome, instructionLocations, desiredBeforeLocal, payload => request("/api/device/instructions/local", {
     method:"POST", body:JSON.stringify(payload),
   },s.token,base),s.deviceId);
-  if (localInstructions.changed) desiredBeforeLocal = await getDesired(equipHome,base,s.token);
+  if (localInstructions.changed) desiredBeforeLocal = await readDesired();
   unpublished = [...local.unpublished, ...localInstructions.unpublished];
   await request(
     "/api/device/heartbeat",
@@ -445,7 +425,7 @@ async function applyState(s: State) {
     s.token,
     base,
   );
-  let desired = await getDesired(equipHome,base,s.token);
+  let desired = await readDesired();
   if (desired.sourceRequests?.length) {
     for (const sourceRequest of desired.sourceRequests) {
       try {
@@ -477,10 +457,10 @@ async function applyState(s: State) {
         ).catch(() => {});
       }
     }
-    desired = await getDesired(equipHome, base, s.token);
+    desired = await readDesired();
   }
   activeTargets = includedTargets(targets, desired);
-  detectedInstructionLocations = locationsForTargets(allInstructionLocations, activeTargets);
+  detectedInstructionLocations = locationsForTargets(allInstructionLocations, activeTargets, desired);
   const currentInstructionSupport = supportedInstructionLocations(detectedInstructionLocations, desired.instructions, s.deviceId);
   const activeInstructionLocations = currentInstructionSupport.locations;
   if (desired.disconnect) {

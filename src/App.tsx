@@ -109,7 +109,7 @@ const Editor = lazyWithReload(() => import("./Editor"));
 const ChangesPage = lazyWithReload(() => import("./Changes"));
 const InstructionsPage = lazyWithReload(() => import("./Instructions"));
 import { pendingChangeCount } from "../shared/changes";
-import { conflictDevices, deployment, deviceStatus } from "./sync-state";
+import { conflictDevices, deployment, deviceStatus, toggledExclusions } from "./sync-state";
 
 const isLandingHash = (value: string) => !value || landingSections.includes(value);
 /* The Vite dev server proxies the dashboard, but installers download from the API port. */
@@ -1685,10 +1685,7 @@ function Devices({
             (device.excludedAgents ?? []).some(item => item.agent === agent.id &&
               item.profile === agent.profile && item.project === agent.project);
           const setAgentIncluded = (agent: Device["agents"][number], included: boolean) => {
-            const shared=device.agents.filter(candidate=>candidate.path===agent.path);
-            const matches=(item:{agent:string;profile?:string;project?:string})=>shared.some(candidate=>item.agent===candidate.id&&item.profile===candidate.profile&&item.project===candidate.project);
-            const remaining = (device.excludedAgents ?? []).filter(item => !matches(item));
-            const excludedAgents = included ? remaining : [...remaining, ...shared.map(candidate=>({agent:candidate.id,...(candidate.profile?{profile:candidate.profile}:{}),...(candidate.project?{project:candidate.project}:{})}))];
+            const excludedAgents = toggledExclusions(device, agent, included);
             return run(() => api(`/devices/${device.id}/agents`, "PATCH", { excludedAgents }),
               included ? `Shared skill folder enabled on ${device.name}.` : `Shared skill folder excluded on ${device.name}.`);
           };
